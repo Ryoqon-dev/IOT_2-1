@@ -1,0 +1,7 @@
+opencv-python==4.11.0.86
+numpy==1.26.4
+pyserial==3.5
+pygrabber==0.2
+pillow==12.2.0
+tensorflow==2.16.1
+tf-keras==2.16.0
