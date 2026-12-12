@@ -21,13 +21,11 @@ from project_f_common import (
     ALLOW_INTEGRATED_CAMERA,
     BASE_DIR,
     DEFAULT_CAMERA_INDEXES,
-    EMPTY_CONFIRM_SECONDS,
     ENABLE_SERIAL,
     ENABLE_SERIAL_CONSOLE,
     FIRMWARE_EQUIPMENT_COUNT,
     LED_EQUIPMENT_COUNT,
-    OCCUPIED_CONFIRM_SECONDS,
-    OCCUPIED_THRESHOLD,
+    LED_HEARTBEAT_SECONDS,
     PREFERRED_CAMERA_NAME,
     ROI_MAX_COUNT,
     SERIAL_BAUD,
@@ -36,6 +34,7 @@ from project_f_common import (
     SERIAL_RECONNECT_DELAY,
 )
 from project_f_exercise_guides import BIKE_VIDEO, WALK_VIDEO, refresh_exercise_guides
+from project_f_state import EquipmentState
 
 try:
     from pygrabber.dshow_graph import FilterGraph
@@ -326,6 +325,7 @@ class BluetoothSerialBridge:
         self.reader = None
         self.console = None
         self.last_state_command = None
+        self.last_state_at = 0.0
 
     def _resolve_ports(self):
         """현재 설정에서 연결 시도할 시리얼 포트 후보 목록을 반환하는 함수."""
@@ -368,7 +368,7 @@ class BluetoothSerialBridge:
                     if self.stop_event.is_set():
                         serial_port.close()
                         return False
-                    if self.last_state_command:
+                    if self.last_state_command and time.monotonic() - self.last_state_at < 2 * LED_HEARTBEAT_SECONDS:
                         self._write_command(serial_port, self.last_state_command)
                     self.serial = serial_port
                 print(f"[INFO] Connected to {port} at {self.baud} baud")
@@ -428,11 +428,12 @@ class BluetoothSerialBridge:
                 self.stop_event.wait(self.reconnect_delay)
 
     @staticmethod
-    def _write_command(serial_port, command):
+    def _write_command(serial_port, command, log=True):
         payload = f"{command}\n".encode("ascii")
         if serial_port.write(payload) != len(payload):
             raise serial.SerialTimeoutException("Incomplete serial write")
-        print(f"[TX] {command}")
+        if log:
+            print(f"[TX] {command}")
 
     def send_command(self, command, remember_state=False):
         """단일 시리얼 명령을 전송하고, 필요하면 재연결 후 보낼 상태로 기억함."""
@@ -442,27 +443,28 @@ class BluetoothSerialBridge:
         with self.lock:
             if self.stop_event.is_set():
                 return
+            log = not remember_state or command != self.last_state_command
             if remember_state:
                 self.last_state_command = command
+                self.last_state_at = time.monotonic()
             serial_port = self.serial
 
             if serial_port and serial_port.is_open:
                 try:
-                    self._write_command(serial_port, command)
+                    self._write_command(serial_port, command, log=log)
                     return
                 except OSError as exc:
                     print(f"[ERROR] Failed to send: {exc}")
                     self._close_serial()
 
-        print("[WARN] Not connected. Command will be sent after reconnect." if remember_state else "[WARN] Not connected. Cannot send.")
+        if log:
+            print("[WARN] Not connected. Will send the current state once connected." if remember_state else "[WARN] Not connected. Cannot send.")
 
     def send_states(self, statuses):
-        """ROI 상태 배열을 Arduino가 이해하는 S:1010 형식으로 변환해 전송함."""
-        led_statuses = list(statuses[:LED_EQUIPMENT_COUNT])
-        if len(led_statuses) < LED_EQUIPMENT_COUNT:
-            led_statuses.extend([0] * (LED_EQUIPMENT_COUNT - len(led_statuses)))
-        state_text = "".join(str(int(status)) for status in led_statuses)
-        self.send_command(f"S:{state_text}", remember_state=True)
+        """확정 상태를 전송하고 확인 중이거나 선택되지 않은 LED는 끈다."""
+        codes = {0: "0", 1: "1", None: "-"}
+        state_text = "".join(codes[status] for status in statuses[:LED_EQUIPMENT_COUNT])
+        self.send_command(f"M:{state_text.ljust(FIRMWARE_EQUIPMENT_COUNT, '-')}", remember_state=True)
 
     def send_user_command(self, user_input):
         """사용자 입력 명령을 검증된 Arduino 명령으로 바꿔 전송함."""
@@ -565,7 +567,7 @@ class GymDashboard:
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.is_open = True
         self.bike_index = bike_index
-        self.bike_occupied = False
+        self.bike_status = None
         self.guide_lookup = guide_lookup
         self.guide_videos = {False: BIKE_VIDEO, True: WALK_VIDEO}
 
@@ -614,10 +616,10 @@ class GymDashboard:
                 x, y, x + 212, y + 106, fill="#1e293b", outline="#334155",
             )
             self.status_items.append(self.canvas.create_oval(
-                x + 16, y + 18, x + 26, y + 28, fill="#4ade80", outline="",
+                x + 16, y + 18, x + 26, y + 28, fill="#94a3b8", outline="",
             ))
             self.status_text_items.append(self.canvas.create_text(
-                x + 34, y + 24, text="사용 가능", anchor="w", fill="#4ade80",
+                x + 34, y + 24, text="확인 중", anchor="w", fill="#94a3b8",
                 font=("Malgun Gothic", 10, "bold"),
             ))
             device_type = "LED" if idx < LED_EQUIPMENT_COUNT else "화면"
@@ -654,12 +656,20 @@ class GymDashboard:
         self._update_exercise_guide()
 
     def _update_exercise_guide(self):
-        video = self.guide_videos[self.bike_occupied]
+        if self.bike_status is None:
+            self.canvas.itemconfig(self.guide_caption, text="국민체력100 · 실내 자전거 상태 확인 중")
+            self.guide_button.configure(text="확인 중", state="disabled")
+            return
+
+        occupied = self.bike_status == 1
+        video = self.guide_videos[occupied]
         self.canvas.itemconfig(self.guide_caption, text=f"국민체력100 · {video.title}")
-        self.guide_button.configure(text="대체 운동 보기" if self.bike_occupied else "사용법 보기")
+        self.guide_button.configure(text="대체 운동 보기" if occupied else "사용법 보기", state="normal")
 
     def _open_exercise_video(self):
-        video = self.guide_videos[self.bike_occupied]
+        if self.bike_status is None:
+            return
+        video = self.guide_videos[self.bike_status == 1]
         if not webbrowser.open(video.url):
             print(f"[안내] 브라우저를 열지 못했습니다. 영상 링크 {video.url}")
 
@@ -676,9 +686,7 @@ class GymDashboard:
         if idx >= len(self.status_items):
             return
 
-        is_occupied = confirmed_status == 1
-        fill = "#f87171" if is_occupied else "#4ade80"
-        status_text = "사용 중" if is_occupied else "사용 가능"
+        fill, status_text = {None: ("#94a3b8", "확인 중"), 0: ("#4ade80", "사용 가능"), 1: ("#f87171", "사용 중")}[confirmed_status]
         timer_text = ""
 
         if transition_label and elapsed_seconds > 0:
@@ -688,11 +696,11 @@ class GymDashboard:
         self.canvas.itemconfig(self.status_text_items[idx], text=status_text, fill=fill)
         self.canvas.itemconfig(
             self.detail_items[idx],
-            text=f"점유 확률 {int(occupied_prob * 100)}%",
+            text=f"점유 확률 {int(occupied_prob * 100)}%" if occupied_prob is not None else "점유 확률 —",
         )
         self.canvas.itemconfig(self.timer_items[idx], text=timer_text)
-        if idx == self.bike_index and is_occupied != self.bike_occupied:
-            self.bike_occupied = is_occupied
+        if idx == self.bike_index and confirmed_status != self.bike_status:
+            self.bike_status = confirmed_status
             self._update_exercise_guide()
 
     def pump(self):
@@ -841,11 +849,12 @@ def select_rois(cap):
 def monitor_frames(cap, rois, classifier, dashboard, serial_bridge, stop_event):
     """실시간 분류와 연속 감지 시간에 따른 상태 변경을 화면과 LED에 반영한다."""
     model, labels, occupied_index = classifier
-    statuses = [0] * len(rois)
-    transition_starts = [None] * len(rois)
+    equipment = [EquipmentState() for _ in rois]
     prediction_errors = [False] * len(rois)
     last_led_statuses = None
-    print("[정보] 모니터링을 시작합니다. 영상 창에서 q를 누르거나 대시보드를 닫으면 종료됩니다.")
+    last_led_sent_at = 0.0
+    window = "Gym AI Real-time Monitoring"
+    print("[정보] 모니터링을 시작합니다. 창을 닫거나 영상 창에서 q를 누르면 종료됩니다.")
 
     while dashboard.pump() and not stop_event.is_set():
         frame = read_camera_frame(cap, attempts=3, delay=0.02)
@@ -854,40 +863,27 @@ def monitor_frames(cap, rois, classifier, dashboard, serial_bridge, stop_event):
         display_frame = frame.copy()
 
         for idx, (x, y, w, h) in enumerate(rois):
+            tracker = equipment[idx]
             try:
                 probabilities = classify_roi(model, frame[y:y + h, x:x + w])
             except (ValueError, cv2.error) as exc:
-                transition_starts[idx] = None
+                tracker.reset()
+                dashboard.update_equipment(idx, None, None)
                 if not prediction_errors[idx]:
                     print(f"[경고] 기구 {idx + 1} 영역 처리 실패: {exc}")
                     prediction_errors[idx] = True
-                cv2.rectangle(display_frame, (x, y), (x + w, y + h), (255, 0, 0), 1)
+                cv2.rectangle(display_frame, (x, y), (x + w, y + h), (148, 163, 184), 1)
                 continue
 
             prediction_errors[idx] = False
             occupied_prob = float(probabilities[occupied_index])
-            detected_status = int(occupied_prob >= OCCUPIED_THRESHOLD)
-            transition_label = None
-            elapsed = 0.0
-            required = OCCUPIED_CONFIRM_SECONDS if detected_status else EMPTY_CONFIRM_SECONDS
-            if detected_status == statuses[idx]:
-                transition_starts[idx] = None
-            else:
-                now = time.monotonic()
-                if transition_starts[idx] is None:
-                    transition_starts[idx] = now
-                elapsed = now - transition_starts[idx]
-                target = "Occupied" if detected_status else "Empty"
-                if elapsed >= required:
-                    statuses[idx] = detected_status
-                    transition_starts[idx] = None
-                    print(f"Gym_{idx + 1} Status {detected_status} ({target})")
-                else:
-                    transition_label = target
-
-            dashboard.update_equipment(idx, statuses[idx], occupied_prob, transition_label, elapsed, required)
-            color = (0, 0, 255) if statuses[idx] else (0, 255, 0)
-            status = "Occupied" if statuses[idx] else "Empty"
+            previous = tracker.confirmed
+            transition_label, elapsed, required = tracker.observe(occupied_prob, time.monotonic())
+            confirmed = tracker.confirmed
+            status, color = {None: ("Checking", (148, 163, 184)), 0: ("Empty", (0, 255, 0)), 1: ("Occupied", (0, 0, 255))}[confirmed]
+            if confirmed != previous:
+                print(f"Gym_{idx + 1} Status {confirmed} ({status})")
+            dashboard.update_equipment(idx, confirmed, occupied_prob, transition_label, elapsed, required)
             timer = f" | {transition_label} {elapsed:.1f}/{required:.0f}s" if transition_label else ""
             text = f"Gym_{idx + 1}: {status} | AI Occ {int(occupied_prob * 100)}%{timer}"
             best = int(np.argmax(probabilities))
@@ -896,13 +892,20 @@ def monitor_frames(cap, rois, classifier, dashboard, serial_bridge, stop_event):
             cv2.putText(display_frame, text, (x, max(y - 10, 20)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
             cv2.putText(display_frame, raw_text, (x, y + h + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1)
 
-        led_statuses = statuses[:LED_EQUIPMENT_COUNT]
-        if serial_bridge is not None and led_statuses != last_led_statuses:
+        led_statuses = [tracker.confirmed for tracker in equipment[:LED_EQUIPMENT_COUNT]]
+        now = time.monotonic()
+        if serial_bridge is not None and (led_statuses != last_led_statuses or now - last_led_sent_at >= LED_HEARTBEAT_SECONDS):
             serial_bridge.send_states(led_statuses)
             last_led_statuses = led_statuses
+            last_led_sent_at = now
 
-        cv2.imshow("Gym AI Real-time Monitoring", display_frame)
+        cv2.imshow(window, display_frame)
         if cv2.waitKey(1) & 0xFF == ord("q"):
+            break
+        try:
+            if cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE) < 1:
+                break
+        except cv2.error:
             break
 
 
@@ -949,6 +952,7 @@ def run_ai_monitor(bike_roi=None):
         return 0
     finally:
         if serial_bridge is not None:
+            serial_bridge.send_states([])
             serial_bridge.stop()
         if dashboard is not None:
             dashboard.close()

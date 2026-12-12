@@ -2,11 +2,13 @@
   HC06_MultiLED_Controller_4equip_fixed.ino
 
   Protocol used by main.py:
-    S:1010  -> equipment0=1, equipment1=0, equipment2=1, equipment3=0
+    M:10--  -> monitoring snapshot, refreshed every second
+    S:1010  -> manual LED test
 
   LED behavior:
     occupied 1 -> red ON, green OFF
     empty    0 -> red OFF, green ON
+    unknown  - -> both OFF
 
   Pin mapping:
     Equipment 0 -> Red 3, Green 4
@@ -23,6 +25,7 @@
 #include <SoftwareSerial.h>
 
 const byte EQUIPMENT_COUNT = 4;
+const unsigned long MONITOR_TIMEOUT_MS = 5000;
 
 const byte RED_PINS[EQUIPMENT_COUNT] = {3, 5, 7, 9};
 const byte GREEN_PINS[EQUIPMENT_COUNT] = {4, 6, 8, 10};
@@ -40,31 +43,36 @@ struct CommandBuffer {
 
 CommandBuffer usbBuffer = {};
 CommandBuffer btBuffer = {};
+char equipmentStates[EQUIPMENT_COUNT] = {};
+bool monitorActive = false;
+unsigned long monitorUpdatedAt = 0;
 
-void setEquipment(byte index, byte occupied);
-void setAll(byte occupied);
+void setEquipment(byte index, char state);
+void setAll(char state);
 void handleCommand(char *cmd);
 void readStream(Stream &stream, CommandBuffer &buffer);
 void flushCommand(CommandBuffer &buffer);
 void trimCommand(char *cmd);
 bool applyStates(const char *states);
 bool applySingle(const char *command);
+bool applyMonitorStates(const char *states);
 
-void setEquipment(byte index, byte occupied) {
-  if (index >= EQUIPMENT_COUNT) return;
+void setEquipment(byte index, char state) {
+  if (index >= EQUIPMENT_COUNT || equipmentStates[index] == state) return;
+  equipmentStates[index] = state;
 
-  digitalWrite(RED_PINS[index], occupied ? HIGH : LOW);
-  digitalWrite(GREEN_PINS[index], occupied ? LOW : HIGH);
+  digitalWrite(RED_PINS[index], state == '1' || state == 'a' ? HIGH : LOW);
+  digitalWrite(GREEN_PINS[index], state == '0' || state == 'a' ? HIGH : LOW);
 
   Serial.print("Equipment ");
   Serial.print(index);
   Serial.print(" = ");
-  Serial.println(occupied ? "occupied" : "empty");
+  Serial.println(state);
 }
 
-void setAll(byte occupied) {
+void setAll(char state) {
   for (byte i = 0; i < EQUIPMENT_COUNT; i++) {
-    setEquipment(i, occupied);
+    setEquipment(i, state);
   }
 }
 
@@ -72,31 +80,24 @@ void handleCommand(char *cmd) {
   trimCommand(cmd);
   if (cmd[0] == '\0') return;
 
+  if (strncmp(cmd, "M:", 2) == 0) {
+    if (!applyMonitorStates(cmd + 2)) Serial.println("Invalid monitoring state");
+    return;
+  }
+
   Serial.print("handleCommand(): '");
   Serial.print(cmd);
   Serial.println("'");
 
   if (cmd[1] == '\0') {
-    if (cmd[0] == '0' || cmd[0] == '1') {
-      setEquipment(0, cmd[0] == '1');
-      return;
-    }
-    if (cmd[0] == 'c') {
-      digitalWrite(GREEN_PINS[0], LOW);
-      digitalWrite(RED_PINS[0], LOW);
-      Serial.println("Equipment 0 = ALL OFF");
-      return;
-    }
-    if (cmd[0] == 'a') {
-      digitalWrite(GREEN_PINS[0], HIGH);
-      digitalWrite(RED_PINS[0], HIGH);
-      Serial.println("Equipment 0 = ALL ON");
+    if (cmd[0] == '0' || cmd[0] == '1' || cmd[0] == 'a' || cmd[0] == 'c') {
+      setEquipment(0, cmd[0] == 'c' ? '-' : cmd[0]);
       return;
     }
   }
 
   if (strcmp(cmd, "ALL:0") == 0 || strcmp(cmd, "ALL:1") == 0) {
-    setAll(cmd[4] == '1');
+    setAll(cmd[4]);
     return;
   }
 
@@ -114,7 +115,7 @@ bool applyStates(const char *states) {
     if (states[i] != '0' && states[i] != '1') return false;
   }
   for (byte i = 0; i < length; i++) {
-    setEquipment(i, states[i] == '1');
+    setEquipment(i, states[i]);
   }
   return true;
 }
@@ -131,7 +132,20 @@ bool applySingle(const char *command) {
   if (*command++ != ':' || (*command != '0' && *command != '1') || command[1] != '\0') {
     return false;
   }
-  setEquipment(index, *command == '1');
+  setEquipment(index, *command);
+  return true;
+}
+
+bool applyMonitorStates(const char *states) {
+  if (strlen(states) != EQUIPMENT_COUNT) return false;
+  for (byte i = 0; i < EQUIPMENT_COUNT; i++) {
+    if (states[i] != '0' && states[i] != '1' && states[i] != '-') return false;
+  }
+  for (byte i = 0; i < EQUIPMENT_COUNT; i++) {
+    setEquipment(i, states[i]);
+  }
+  monitorUpdatedAt = millis();
+  monitorActive = strcmp(states, "----") != 0;
   return true;
 }
 
@@ -189,14 +203,19 @@ void setup() {
   for (byte i = 0; i < EQUIPMENT_COUNT; i++) {
     pinMode(RED_PINS[i], OUTPUT);
     pinMode(GREEN_PINS[i], OUTPUT);
-    setEquipment(i, 0);
+    setEquipment(i, '-');
   }
 
   Serial.println("LED receiver ready.");
-  Serial.println("Commands: 0,1,a,c, E0:1, ALL:0, S:1010, 1010, index:val");
+  Serial.println("Commands: M:10--, 0,1,a,c, E0:1, ALL:0, S:1010, 1010, index:val");
 }
 
 void loop() {
   readStream(Serial, usbBuffer);
   readStream(BTSerial, btBuffer);
+  if (monitorActive && millis() - monitorUpdatedAt >= MONITOR_TIMEOUT_MS) {
+    monitorActive = false;
+    setAll('-');
+    Serial.println("Monitoring timeout: LEDs off");
+  }
 }

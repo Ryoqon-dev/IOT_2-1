@@ -6,7 +6,7 @@
 
 <p align="center"><a href="#빠른-시작">빠른 시작</a> · <a href="#arduino-연결">Arduino 연결</a> · <a href="#운동-영상-안내">운동 영상 안내</a> · <a href="#오픈소스와-openapi">오픈소스와 OpenAPI</a></p>
 
-<p align="center"><img src="docs/dashboard.png" width="720" alt="기구 6대의 사용 상태와 점유 확률을 표시하고, 실내 자전거가 사용 중일 때 걷기 영상을 안내하는 Project F 대시보드"></p>
+<p align="center"><img src="docs/dashboard.png" width="720" alt="확인 중, 사용 가능, 사용 중을 구분하고 실내 자전거가 사용 중일 때 걷기 영상을 안내하는 Project F 대시보드"></p>
 
 <p align="center"><sub>예시 상태를 입력해 캡처한 실제 대시보드 화면</sub></p>
 
@@ -18,7 +18,7 @@ flowchart LR
     ROI --> AI[TensorFlow · 점유 확률]
     AI --> STATE[10초 연속 감지로 상태 확정]
     STATE --> UI[Tkinter 대시보드]
-    STATE --> SERIAL[USB 또는 HC-06 Bluetooth 직렬 통신]
+    STATE --> SERIAL[USB 또는 HC-06 · 주기적으로 상태 전송]
     SERIAL --> LED[Arduino · 빨강 / 초록 LED]
     STATE --> GUIDE[운동 영상 선택 · 실내 자전거 또는 걷기]
     KSPO[국민체력100 OpenAPI] -. 영상 링크 .-> GUIDE
@@ -26,8 +26,8 @@ flowchart LR
 ```
 
 - 영상에서 모니터링할 운동 기구의 영역(ROI)을 순서대로 선택합니다. 기본값으로 최대 **6개**의 영역을 분석합니다.
-- `Occupied` 확률이 **90% 이상으로 10초간** 유지되면 `사용 중`으로 확정합니다. 확률이 **90% 미만으로 10초간** 유지되면 `사용 가능`으로 돌아갑니다.
-- 처음 **4개** 영역은 Arduino의 LED와 대응합니다. **빨강**은 사용 중, **초록**은 사용 가능을 뜻합니다. 나머지 영역은 대시보드와 영상 창에서 확인합니다.
+- 시작 직후나 영상 분석 오류가 발생한 기구는 회색 **확인 중**으로 표시합니다. 점유 확률이 **90% 이상으로 10초간** 유지되면 `사용 중`, **90% 미만으로 10초간** 유지되면 `사용 가능`으로 확정합니다. 관측이 **5초 이상** 비면 해당 기구 상태를 다시 확인합니다.
+- 처음 **4개** 영역은 Arduino LED와 대응합니다. **빨강**은 사용 중, **초록**은 사용 가능이며, 확인 중이거나 선택하지 않은 영역의 LED는 꺼집니다.
 - 지정한 실내 자전거가 비어 있으면 **사용법 보기**가 표시되고, 점유가 확정되면 **대체 운동 보기**로 전환됩니다.
 - 영상은 PC에서 처리하며 저장하거나 외부로 전송하지 않습니다. 모델과 라벨은 저장소에 포함되어 있습니다.
 
@@ -54,7 +54,7 @@ $env:ENABLE_SERIAL = '0'
 
 1. 영상 창에서 기구 주변을 마우스로 드래그하고 `Space` 또는 `Enter`로 저장합니다.
 2. 추가할 기구가 없으면 `c`를 눌러 영역 선택을 마칩니다. 최대 개수까지 선택하면 곧바로 모니터링이 시작됩니다.
-3. 영상 창에서 `q`를 누르거나 대시보드를 닫아 종료합니다.
+3. 영상 창에서 `q`를 누르거나 영상 창 또는 대시보드를 닫아 종료합니다.
 
 ### 연결 점검
 
@@ -77,6 +77,8 @@ $env:ENABLE_SERIAL = '0'
 
 Arduino Uno, 빨강 LED 4개, 초록 LED 4개, LED별 전류 제한 저항이 필요합니다. USB 케이블로 먼저 점등을 확인하고, 무선으로 사용하려면 HC-06을 추가로 연결합니다.
 
+기존에 스케치를 올려 둔 Arduino도 최신 스케치를 다시 업로드하세요. 자동 모니터링에서 사용하는 `M:` 명령은 최신 스케치에서 처리합니다.
+
 | ROI / 명령 인덱스 | 빨강 LED | 초록 LED |
 | --- | --- | --- |
 | ROI 1 / `0` | D3 | D4 |
@@ -97,7 +99,9 @@ Arduino Uno, 빨강 LED 4개, 초록 LED 4개, LED별 전류 제한 저항이 �
    .\.venv\Scripts\python.exe main.py
    ```
 
-스케치는 USB와 HC-06 양쪽에서 `9600` baud로 줄바꿈(`\n`)으로 구분한 명령을 받습니다. `S:1010`은 ROI 1·3을 사용 중으로, 2·4를 사용 가능으로 표시합니다. `E0:1`은 첫 번째 기구만 사용 중으로 바꾸고, `ALL:0`은 전부 사용 가능으로 바꿉니다. 시리얼 모니터나 다른 프로그램에서 같은 COM 포트를 사용 중이면 닫아 주세요.
+스케치는 USB와 HC-06 양쪽에서 `9600` baud로 줄바꿈(`\n`)으로 구분한 명령을 받습니다. 모니터링 중에는 상태가 변할 때와 약 **1초마다** `M:10--` 형식으로 전송합니다. 이 예시에서 ROI 1은 빨강, ROI 2는 초록, ROI 3·4는 소등입니다. Arduino는 상태 신호를 **5초간** 받지 못하면 모든 LED를 끕니다.
+
+수동 테스트는 모니터링 프로그램을 종료한 상태에서 진행합니다. `S:1010`은 ROI 1·3을 빨강, 2·4를 초록으로 표시합니다. `E0:1`은 첫 번째 기구만 빨강으로 바꾸고, `ALL:0`은 모두 초록으로 바꿉니다. 시리얼 모니터나 다른 프로그램에서 같은 COM 포트를 사용 중이면 닫아 주세요.
 
 Arduino CLI로 스케치가 빌드되는지 확인할 수 있습니다. [Arduino CLI 설치](https://docs.arduino.cc/arduino-cli/installation/)
 
@@ -109,7 +113,7 @@ arduino-cli compile --fqbn arduino:avr:uno arduino/HC06_MultiLED_Controller_4equ
 
 ## 운동 영상 안내
 
-`--exercise-guide` 뒤에 **실내 자전거를 선택할 ROI 번호**를 적습니다. 실내 자전거를 두 번째로 선택하는 경우 아래처럼 실행합니다. 대시보드 버튼을 누르면 `사용 가능` 상태에서는 실내 자전거타기 영상이, `사용 중` 상태에서는 대체 유산소 운동인 걷기 영상이 브라우저에서 열립니다. [실내 자전거타기](https://www.youtube.com/watch?v=7q4Qz15toLo) · [걷기](https://www.youtube.com/watch?v=PtvDeH7B--k)
+`--exercise-guide` 뒤에 **실내 자전거를 선택할 ROI 번호**를 적습니다. 실내 자전거를 두 번째로 선택하는 경우 아래처럼 실행합니다. 상태가 확정되면 버튼을 사용할 수 있습니다. `사용 가능` 상태에서는 실내 자전거타기 영상이, `사용 중` 상태에서는 대체 유산소 운동인 걷기 영상이 브라우저에서 열립니다. [실내 자전거타기](https://www.youtube.com/watch?v=7q4Qz15toLo) · [걷기](https://www.youtube.com/watch?v=PtvDeH7B--k)
 
 ```powershell
 .\.venv\Scripts\python.exe main.py --exercise-guide 2
@@ -134,9 +138,18 @@ $env:KSPO_SERVICE_KEY = [Net.NetworkCredential]::new('', $secureKey).Password
 | [`main.py`](main.py) | 실행 진입점 |
 | [`project_f_common.py`](project_f_common.py) | 환경 변수와 기본 설정 |
 | [`project_f_features.py`](project_f_features.py) | ROI 선택, AI 추론, 대시보드, 시리얼 통신 |
+| [`project_f_state.py`](project_f_state.py) | 점유 판정, 확정 대기 시간, 관측 중단 처리 |
 | [`project_f_exercise_guides.py`](project_f_exercise_guides.py) | 국민체력100 운동 영상 링크 조회 |
 | [`keras_model.h5`](keras_model.h5), [`labels.txt`](labels.txt) | 학습 모델과 `Empty` / `Occupied` 클래스 |
 | [`arduino/`](arduino/) | Arduino LED 제어 스케치 |
+
+## 변경 검증
+
+`main`에 푸시하거나 Pull Request를 열면 상태 전환·시리얼 전송 테스트, 모델 샘플 추론, Arduino Uno 스케치 빌드가 실행됩니다. [GitHub Actions 실행 내역](https://github.com/Ryoqon-dev/IOT_2-1/actions)
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
 
 ## 오픈소스와 OpenAPI
 
