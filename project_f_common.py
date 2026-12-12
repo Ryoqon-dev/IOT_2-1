@@ -1,12 +1,8 @@
 """Project_F에서 공통으로 사용하는 라이브러리, 실행 환경, 상수를 모아둔 모듈."""
 
 import os
-import shutil
-import sys
 import subprocess
-import logging
-import contextlib
-import json
+import sys
 from pathlib import Path
 
 os.environ.setdefault("TF_USE_LEGACY_KERAS", "1")
@@ -37,50 +33,34 @@ def ensure_project_venv(entry_file=None):
     if not script_path.exists():
         return
 
-    os.environ["VIRTUAL_ENV"] = str(venv_dir)
-    os.environ["PATH"] = str(venv_dir / "Scripts") + os.pathsep + os.environ.get("PATH", "")
-    completed = subprocess.run([str(venv_python), str(script_path), *sys.argv[1:]], env=os.environ.copy())
+    env = os.environ.copy()
+    env["VIRTUAL_ENV"] = str(venv_dir)
+    env["PATH"] = str(venv_dir / "Scripts") + os.pathsep + env.get("PATH", "")
+    completed = subprocess.run([str(venv_python), str(script_path), *sys.argv[1:]], check=False, env=env)
     sys.exit(completed.returncode)
 
 
-ensure_project_venv()
+def read_positive_int(name, default, maximum=None):
+    raw_value = os.environ.get(name, default)
+    try:
+        value = int(raw_value)
+    except ValueError:
+        value = 0
+    if value < 1 or (maximum is not None and value > maximum):
+        valid_range = f"1~{maximum}" if maximum is not None else "1 이상의"
+        raise ValueError(f"{name} 값은 {valid_range} 정수여야 합니다 (현재: {raw_value!r}).")
+    return value
 
-if os.name == "nt":
-    os.system("chcp 65001 > nul")
-
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-
-import cv2
-import numpy as np
-import serial
-import threading
-import time
-import tkinter as tk
-from PIL import Image, ImageOps
-from serial.tools import list_ports
-
-try:
-    from pygrabber.dshow_graph import FilterGraph
-except Exception:
-    FilterGraph = None
-
-logging.getLogger("tensorflow").setLevel(logging.ERROR)
-logging.getLogger("absl").setLevel(logging.ERROR)
-
-with open(os.devnull, "w", encoding="utf-8") as devnull:
-    with contextlib.redirect_stderr(devnull):
-        from tf_keras.models import load_model
 
 OCCUPIED_THRESHOLD = 0.90
 OCCUPIED_CONFIRM_SECONDS = 10.0
 EMPTY_CONFIRM_SECONDS = 10.0
-ROI_MAX_COUNT = int(os.environ.get("ROI_MAX_COUNT", os.environ.get("ROI_COUNT", "6")))
-LED_EQUIPMENT_COUNT = int(os.environ.get("LED_EQUIPMENT_COUNT", "4"))
+ROI_MAX_COUNT = read_positive_int("ROI_MAX_COUNT", os.environ.get("ROI_COUNT", "6"))
+FIRMWARE_EQUIPMENT_COUNT = 4
+LED_EQUIPMENT_COUNT = read_positive_int("LED_EQUIPMENT_COUNT", "4", FIRMWARE_EQUIPMENT_COUNT)
 SERIAL_PORT = os.environ.get("SERIAL_PORT", "AUTO")
 SERIAL_PREFERRED_PORT = os.environ.get("SERIAL_PREFERRED_PORT", "COM4")
-SERIAL_BAUD = int(os.environ.get("SERIAL_BAUD", "9600"))
+SERIAL_BAUD = read_positive_int("SERIAL_BAUD", "9600")
 SERIAL_RECONNECT_DELAY = 3.0
 ENABLE_SERIAL = os.environ.get("ENABLE_SERIAL", "1") == "1"
 ENABLE_SERIAL_CONSOLE = os.environ.get("ENABLE_SERIAL_CONSOLE", "0") == "1"

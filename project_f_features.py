@@ -1,26 +1,59 @@
 """Project_F의 ROI, OpenCV, GUI, 시리얼 통신, AI 모델 기능을 구현한 모듈."""
 
-from project_f_common import *
+import argparse
+import json
+import logging
+import os
+import subprocess
+import threading
+import time
+import tkinter as tk
+from concurrent.futures import Future
+
+import cv2
+import numpy as np
+import serial
+from PIL import Image, ImageOps
+from serial.tools import list_ports
+
+from project_f_common import (
+    ALLOW_INTEGRATED_CAMERA,
+    BASE_DIR,
+    DEFAULT_CAMERA_INDEXES,
+    EMPTY_CONFIRM_SECONDS,
+    ENABLE_SERIAL,
+    ENABLE_SERIAL_CONSOLE,
+    FIRMWARE_EQUIPMENT_COUNT,
+    LED_EQUIPMENT_COUNT,
+    OCCUPIED_CONFIRM_SECONDS,
+    OCCUPIED_THRESHOLD,
+    PREFERRED_CAMERA_NAME,
+    ROI_MAX_COUNT,
+    SERIAL_BAUD,
+    SERIAL_PORT,
+    SERIAL_PREFERRED_PORT,
+    SERIAL_RECONNECT_DELAY,
+)
+from project_f_holidays import holiday_summary
+
+try:
+    from pygrabber.dshow_graph import FilterGraph
+except ImportError:
+    FilterGraph = None
 
 
 def get_directshow_camera_devices():
     """Windows DirectShow에서 인식한 카메라 장치 이름 목록을 가져오는 함수."""
     if FilterGraph is None:
         return []
+    from comtypes import COMError
+
     try:
         graph = FilterGraph()
         return graph.get_input_devices()
-    except Exception as exc:
+    except (COMError, OSError) as exc:
         print(f"[경고] DirectShow 카메라 목록을 읽지 못했습니다: {exc}")
         return []
-
-
-def get_camera_device_name(camera_index):
-    """카메라 index에 해당하는 DirectShow 장치 이름을 반환하는 함수."""
-    devices = get_directshow_camera_devices()
-    if 0 <= camera_index < len(devices):
-        return devices[camera_index]
-    return ""
 
 
 def is_integrated_camera_name(device_name):
@@ -30,68 +63,51 @@ def is_integrated_camera_name(device_name):
     return any(keyword in lowered_name for keyword in integrated_keywords)
 
 
-def find_preferred_camera_indexes():
+def find_preferred_camera_indexes(devices):
     """설정된 카메라 이름 또는 USB 키워드에 맞는 카메라 index 후보를 찾는 함수."""
-    devices = get_directshow_camera_devices()
-    if not devices:
-        return []
-
     preferred_text = PREFERRED_CAMERA_NAME.lower()
     preferred_indexes = [
         index
         for index, device_name in enumerate(devices)
-        if preferred_text in device_name.lower()
+        if preferred_text and preferred_text in device_name.lower()
     ]
 
     if preferred_indexes:
         return preferred_indexes
 
-    usb_indexes = [
+    return [
         index
         for index, device_name in enumerate(devices)
-        if "usb" in device_name.lower() and "integrated" not in device_name.lower()
+        if "usb" in device_name.lower() and not is_integrated_camera_name(device_name)
     ]
-    return usb_indexes
 
 
-def parse_camera_indexes():
+def parse_camera_indexes(devices):
     """환경변수와 장치 목록을 바탕으로 실제 시도할 카메라 index 순서를 만드는 함수."""
-    raw_indexes = os.environ.get("USB_CAMERA_INDEXES")
-    preferred_indexes = find_preferred_camera_indexes()
-
-    if preferred_indexes:
-        return tuple(preferred_indexes)
-
-    if raw_indexes:
-        candidates = raw_indexes.split(",")
-    elif os.environ.get("USB_CAMERA_INDEX"):
-        preferred_index = os.environ["USB_CAMERA_INDEX"]
-        candidates = [preferred_index, *[str(index) for index in DEFAULT_CAMERA_INDEXES]]
-    elif FilterGraph is not None:
-        candidates = [str(index) for index in DEFAULT_CAMERA_INDEXES] if ALLOW_INTEGRATED_CAMERA else []
-    else:
-        candidates = [str(index) for index in DEFAULT_CAMERA_INDEXES] if ALLOW_INTEGRATED_CAMERA else []
+    raw_indexes = os.environ.get("USB_CAMERA_INDEXES") or os.environ.get("USB_CAMERA_INDEX")
+    if not raw_indexes:
+        preferred = find_preferred_camera_indexes(devices)
+        if ALLOW_INTEGRATED_CAMERA:
+            fallback = range(len(devices)) if devices else DEFAULT_CAMERA_INDEXES
+            return tuple(dict.fromkeys([*preferred, *fallback]))
+        return tuple(preferred)
 
     camera_indexes = []
-    for candidate in candidates:
-        candidate = candidate.strip()
-        if not candidate:
-            continue
+    for candidate in raw_indexes.split(","):
         try:
             camera_index = int(candidate)
         except ValueError:
-            print(f"[경고] 잘못된 카메라 index 값은 건너뜁니다: {candidate}")
-            continue
-        if camera_index not in camera_indexes:
+            camera_index = -1
+        if camera_index < 0:
+            print(f"[경고] 잘못된 카메라 index 값은 건너뜁니다: {candidate!r}")
+        elif camera_index not in camera_indexes:
             camera_indexes.append(camera_index)
 
-    return tuple(camera_indexes or (DEFAULT_CAMERA_INDEXES if ALLOW_INTEGRATED_CAMERA else ()))
+    return tuple(camera_indexes)
 
 
-CAMERA_INDEXES = parse_camera_indexes()
 CAMERA_READ_ATTEMPTS = 10
 CAMERA_READ_DELAY = 0.1
-BASE_DIR = Path(__file__).resolve().parent
 
 
 def get_serial_ports():
@@ -101,6 +117,9 @@ def get_serial_ports():
 
 def get_serial_port_candidates():
     """설정값과 감지 결과를 합쳐 중복 없는 시리얼 포트 후보 목록을 만드는 함수."""
+    if SERIAL_PORT.upper() != "AUTO":
+        return [SERIAL_PORT]
+
     ports = get_serial_ports()
     candidates = []
 
@@ -108,9 +127,6 @@ def get_serial_port_candidates():
         """중복을 피하면서 후보 포트 이름을 목록에 추가함."""
         if port_name and port_name not in candidates:
             candidates.append(port_name)
-
-    if SERIAL_PORT.upper() != "AUTO":
-        add_candidate(SERIAL_PORT)
 
     add_candidate(SERIAL_PREFERRED_PORT)
 
@@ -142,19 +158,21 @@ def get_windows_port_device_records():
         return []
 
     command = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
         "Get-PnpDevice -Class Ports -ErrorAction SilentlyContinue | "
         "Select-Object Status,FriendlyName,InstanceId | ConvertTo-Json -Compress"
     )
     try:
         completed = subprocess.run(
             ["powershell", "-NoProfile", "-Command", command],
+            check=True,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=10,
         )
-    except Exception as exc:
+    except (OSError, subprocess.SubprocessError) as exc:
         print(f"[경고] Windows 포트 장치 목록을 읽지 못했습니다: {exc}")
         return []
 
@@ -172,51 +190,22 @@ def get_windows_port_device_records():
     return records if isinstance(records, list) else []
 
 
-def detect_serial_port():
-    """우선 포트, Arduino/블루투스 키워드, 첫 번째 포트 순서로 사용할 COM 포트를 고르는 함수."""
-    candidates = get_serial_port_candidates()
-    return candidates[0] if candidates else None
-
-
-def prepare_model_path(model_path):
-    """한글 경로에서 H5 모델 로드가 실패하지 않도록 필요하면 ASCII 캐시 경로로 복사함."""
-    model_path = Path(model_path).resolve()
-    path_text = str(model_path)
-
-    try:
-        path_text.encode("ascii")
-        return path_text
-    except UnicodeEncodeError:
-        pass
-
-    cache_root = Path(os.environ.get("PROJECT_F_MODEL_CACHE", r"C:\Temp\Project_F_model_cache"))
-    cache_root.mkdir(parents=True, exist_ok=True)
-    cached_model_path = cache_root / model_path.name
-
-    if (
-        not cached_model_path.exists()
-        or cached_model_path.stat().st_size != model_path.stat().st_size
-        or cached_model_path.stat().st_mtime < model_path.stat().st_mtime
-    ):
-        shutil.copy2(model_path, cached_model_path)
-
-    return str(cached_model_path)
-
-
 def read_camera_frame(cap, attempts=CAMERA_READ_ATTEMPTS, delay=CAMERA_READ_DELAY):
     """카메라 프레임을 여러 번 재시도해 유효한 프레임 하나를 읽는 함수."""
-    for _ in range(attempts):
+    for attempt in range(attempts):
         ret, frame = cap.read()
         if ret and frame is not None and frame.size > 0:
             return frame
-        time.sleep(delay)
+        if attempt + 1 < attempts:
+            time.sleep(delay)
 
     return None
 
 
-def open_camera(camera_indexes=CAMERA_INDEXES):
+def open_camera():
     """설정된 카메라 후보를 순서대로 열어 실제 프레임을 읽을 수 있는 카메라를 반환하는 함수."""
     devices = get_directshow_camera_devices()
+    camera_indexes = parse_camera_indexes(devices)
     if devices:
         for device_index, device_name in enumerate(devices):
             print(f"[정보] DirectShow 카메라 {device_index}: {device_name}")
@@ -227,9 +216,9 @@ def open_camera(camera_indexes=CAMERA_INDEXES):
         print("[안내] 임시로 내장 카메라도 허용하려면 ALLOW_INTEGRATED_CAMERA=1 로 실행하세요.")
         return None
 
-    print(f"[정보] 카메라 시도 순서: {camera_indexes} (장치 이름 기준 USB 카메라만 기본 허용)")
+    print(f"[정보] 카메라 시도 순서: {camera_indexes}")
     for camera_index in camera_indexes:
-        device_name = get_camera_device_name(camera_index)
+        device_name = devices[camera_index] if camera_index < len(devices) else ""
         if device_name and is_integrated_camera_name(device_name) and not ALLOW_INTEGRATED_CAMERA:
             print(f"[정보] 내장 카메라 후보는 건너뜁니다: index {camera_index} ({device_name})")
             continue
@@ -272,30 +261,49 @@ def find_label_index(labels, target_name):
 def load_class_names(label_path):
     """labels.txt 파일을 읽어 비어 있지 않은 클래스 라벨 목록을 만드는 함수."""
     with open(label_path, "r", encoding="utf-8") as label_file:
-        labels = [line.strip() for line in label_file.readlines() if line.strip()]
+        labels = [line.strip() for line in label_file if line.strip()]
     if not labels:
         raise ValueError("labels.txt가 비어 있습니다.")
     return labels
 
 
 def validate_model_and_labels(loaded_model, labels):
-    """모델 출력 개수와 라벨 개수가 맞는지 확인하고 입력 크기 경고를 출력함."""
+    """단일 이미지 입력과 라벨 수에 맞는 분류 출력인지 검사한다."""
     output_shape = loaded_model.output_shape
-    if isinstance(output_shape, list):
-        output_shape = output_shape[0]
-
-    output_count = output_shape[-1]
-    if output_count != len(labels):
+    if isinstance(output_shape, list) or len(output_shape) != 2 or output_shape[-1] != len(labels):
         raise ValueError(
-            f"모델 출력 개수({output_count})와 labels.txt 라벨 개수({len(labels)})가 다릅니다."
+            f"모델 출력({output_shape})은 labels.txt의 {len(labels)}개 클래스와 일치해야 합니다."
         )
 
     input_shape = loaded_model.input_shape
-    if isinstance(input_shape, list):
-        input_shape = input_shape[0]
+    if isinstance(input_shape, list) or tuple(input_shape[1:]) != (224, 224, 3):
+        raise ValueError(f"모델 입력은 (None, 224, 224, 3) 형태여야 합니다 (현재: {input_shape}).")
 
-    if len(input_shape) == 4 and tuple(input_shape[1:]) != (224, 224, 3):
-        print(f"[경고] 모델 입력 형태가 Teachable Machine 기본값 (None, 224, 224, 3)과 다릅니다: {input_shape}")
+
+def load_classifier():
+    """레거시 Keras 모델과 라벨을 검증해서 함께 반환한다."""
+    import h5py
+
+    logging.getLogger("tensorflow").setLevel(logging.ERROR)
+    from tf_keras.models import load_model
+
+    # Python으로 파일을 열어 Windows의 한글 경로를 HDF5에 직접 넘기지 않는다.
+    with (BASE_DIR / "keras_model.h5").open("rb") as source, h5py.File(source, "r") as model_file:
+        model = load_model(model_file, compile=False)
+    labels = load_class_names(BASE_DIR / "labels.txt")
+    validate_model_and_labels(model, labels)
+    return model, labels, find_label_index(labels, "Occupied")
+
+
+def classify_roi(model, crop):
+    """BGR 프레임 영역을 Teachable Machine 형식으로 변환하고 해당 영역을 분류한다."""
+    rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+    resized = ImageOps.fit(Image.fromarray(rgb), (224, 224), Image.Resampling.LANCZOS)
+    normalized = np.asarray(resized, dtype=np.float32) / 127.5 - 1.0
+    probabilities = model(normalized[np.newaxis, ...], training=False).numpy()[0]
+    if not np.isfinite(probabilities).all():
+        raise ValueError("모델이 유효하지 않은 확률을 반환했습니다.")
+    return probabilities
 
 
 def is_valid_state_string(value):
@@ -317,11 +325,6 @@ class BluetoothSerialBridge:
         self.reader = None
         self.console = None
         self.last_state_command = None
-
-    def _resolve_port(self):
-        """AUTO 설정이면 현재 연결된 장치에서 사용할 포트를 자동 감지함."""
-        ports = self._resolve_ports()
-        return ports[0] if ports else None
 
     def _resolve_ports(self):
         """현재 설정에서 연결 시도할 시리얼 포트 후보 목록을 반환하는 함수."""
@@ -351,40 +354,51 @@ class BluetoothSerialBridge:
             return False
 
         for port in ports:
+            if self.stop_event.is_set():
+                return False
+            serial_port = None
             try:
-                serial_port = serial.Serial(port, self.baud, timeout=1)
-                time.sleep(2)
+                serial_port = serial.Serial(port, self.baud, timeout=1, write_timeout=1)
+                # USB로 연결된 Arduino는 포트를 열 때 재시작할 수 있다.
+                if self.stop_event.wait(2):
+                    serial_port.close()
+                    return False
                 with self.lock:
+                    if self.stop_event.is_set():
+                        serial_port.close()
+                        return False
+                    if self.last_state_command:
+                        self._write_command(serial_port, self.last_state_command)
                     self.serial = serial_port
                 print(f"[INFO] Connected to {port} at {self.baud} baud")
-
-                if self.last_state_command:
-                    self.send_command(self.last_state_command, remember_state=False)
                 return True
-            except Exception as exc:
+            except (OSError, ValueError) as exc:
                 print(f"[ERROR] Could not open {port}: {exc}")
-                with self.lock:
-                    self.serial = None
+                if serial_port is not None:
+                    serial_port.close()
+                if self.stop_event.is_set():
+                    return False
 
         return False
 
-    def close_serial(self):
+    def _close_serial(self):
         """현재 열려 있는 시리얼 포트를 닫고 연결 상태를 비움."""
-        with self.lock:
-            serial_port = self.serial
-            self.serial = None
-
+        serial_port = self.serial
+        self.serial = None
         if serial_port:
             try:
                 serial_port.close()
-            except Exception:
-                pass
+            except OSError as exc:
+                print(f"[WARN] Serial close failed: {exc}")
             print("[INFO] Serial closed")
 
     def stop(self):
         """수신 루프를 멈추고 시리얼 포트를 닫음."""
         self.stop_event.set()
-        self.close_serial()
+        if self.reader is not None and self.reader.is_alive():
+            self.reader.join(timeout=2)
+        with self.lock:
+            self._close_serial()
 
     def _reader_loop(self):
         """시리얼 연결을 유지하며 Arduino에서 들어오는 메시지를 계속 읽는 함수."""
@@ -404,43 +418,42 @@ class BluetoothSerialBridge:
 
                 text = line.decode(errors="ignore").rstrip("\r\n")
                 print(f"[RX] {text}")
-            except serial.SerialException as exc:
-                print(f"[ERROR] Serial exception: {exc}")
-                self.close_serial()
+            except (OSError, AttributeError) as exc:
+                # Windows 읽기가 끝나기 전에 쓰기 실패로 포트가 닫힐 수 있다.
+                with self.lock:
+                    if self.serial is serial_port:
+                        print(f"[ERROR] Serial exception: {exc}")
+                        self._close_serial()
                 self.stop_event.wait(self.reconnect_delay)
-            except Exception as exc:
-                print(f"[ERROR] Reader thread exception: {exc}")
-                self.stop_event.wait(0.5)
+
+    @staticmethod
+    def _write_command(serial_port, command):
+        payload = f"{command}\n".encode("ascii")
+        if serial_port.write(payload) != len(payload):
+            raise serial.SerialTimeoutException("Incomplete serial write")
+        print(f"[TX] {command}")
 
     def send_command(self, command, remember_state=False):
         """단일 시리얼 명령을 전송하고, 필요하면 재연결 후 보낼 상태로 기억함."""
         if command is None:
             return
 
-        if remember_state:
-            self.last_state_command = command
-
-        payload = f"{command}\n".encode()
-        send_failed = False
         with self.lock:
+            if self.stop_event.is_set():
+                return
+            if remember_state:
+                self.last_state_command = command
             serial_port = self.serial
 
             if serial_port and serial_port.is_open:
                 try:
-                    serial_port.write(payload)
-                    print(f"[TX] {command}")
+                    self._write_command(serial_port, command)
                     return
-                except Exception as exc:
+                except OSError as exc:
                     print(f"[ERROR] Failed to send: {exc}")
-                    send_failed = True
+                    self._close_serial()
 
-        if send_failed:
-            self.close_serial()
         print("[WARN] Not connected. Command will be sent after reconnect." if remember_state else "[WARN] Not connected. Cannot send.")
-        if remember_state:
-            return
-        if not send_failed:
-            self.close_serial()
 
     def send_states(self, statuses):
         """ROI 상태 배열을 Arduino가 이해하는 S:1010 형식으로 변환해 전송함."""
@@ -474,9 +487,9 @@ class BluetoothSerialBridge:
 
         if upper_user.startswith("S:"):
             payload = user[2:]
-            if is_valid_state_string(payload):
+            if len(payload) <= FIRMWARE_EQUIPMENT_COUNT and is_valid_state_string(payload):
                 return f"S:{payload}"
-            print("[WARN] S: must be followed by only 0/1 values. Example: S:1010")
+            print(f"[WARN] S: accepts 1–{FIRMWARE_EQUIPMENT_COUNT} binary digits. Example: S:1010")
             return None
 
         if upper_user.startswith("ALL:"):
@@ -486,22 +499,18 @@ class BluetoothSerialBridge:
             print("[WARN] ALL: must be followed by 0 or 1. Example: ALL:1")
             return None
 
-        if upper_user.startswith("E") and ":" in user:
-            left, right = user.split(":", 1)
-            index_text = left[1:]
-            if index_text.isdigit() and right in ("0", "1"):
-                return f"E{int(index_text)}:{right}"
-            print("[WARN] Expected E<index>:<0|1>. Example: E0:1")
-            return None
-
         if ":" in user:
-            left, right = user.split(":", 1)
-            if left.isdigit() and right in ("0", "1"):
-                return f"{int(left)}:{right}"
-            print("[WARN] Expected index:value. Example: 2:1")
+            left, right = upper_user.split(":", 1)
+            prefix = "E" if left.startswith("E") else ""
+            index = left.removeprefix("E")
+            if index and index.isascii() and index.isdecimal() and right in ("0", "1"):
+                index = index.lstrip("0") or "0"
+                if len(index) == 1 and int(index) < FIRMWARE_EQUIPMENT_COUNT:
+                    return f"{prefix}{index}:{right}"
+            print(f"[WARN] Expected a device index from 0 to {FIRMWARE_EQUIPMENT_COUNT - 1} and a bit. Example: E0:1")
             return None
 
-        if is_valid_state_string(user):
+        if len(user) <= FIRMWARE_EQUIPMENT_COUNT and is_valid_state_string(user):
             return f"S:{user}"
 
         print("[WARN] Unknown command format. Type 'help' for usage.")
@@ -547,120 +556,86 @@ Serial commands:
 class GymDashboard:
     """Tkinter 창에 각 운동기구의 AI 감지 상태와 확정 대기 시간을 표시하는 클래스."""
 
-    def __init__(self, equipment_count):
+    def __init__(self, equipment_count, holidays=None):
         """대시보드 창과 캔버스를 만들고 운동기구 표시 영역을 초기화함."""
         self.root = tk.Tk()
-        self.root.title("Gym AI Dashboard")
-        self.root.geometry("720x460")
-        self.root.configure(bg="#f3f5f7")
+        self.root.title("Project F · Gym AI Dashboard")
+        self.root.configure(bg="#0f172a")
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.is_open = True
+        self.holidays = holidays
 
+        rows = (equipment_count + 2) // 3
+        height = 154 + rows * 117 + (45 if holidays is not None else 0)
         self.canvas = tk.Canvas(
             self.root,
             width=720,
-            height=460,
-            bg="#f3f5f7",
+            height=height,
+            scrollregion=(0, 0, 720, height),
+            bg="#0f172a",
             highlightthickness=0,
         )
+        if height > self.root.winfo_screenheight() - 100:
+            self.canvas.configure(height=self.root.winfo_screenheight() - 100)
+            scrollbar = tk.Scrollbar(self.root, orient="vertical", command=self.canvas.yview)
+            scrollbar.pack(side="right", fill="y")
+            self.canvas.configure(yscrollcommand=scrollbar.set)
         self.canvas.pack(fill="both", expand=True)
+        self.root.resizable(False, False)
 
         self.status_items = []
+        self.status_text_items = []
         self.detail_items = []
         self.timer_items = []
-        self._draw_floor_plan(equipment_count)
+        self._draw_equipment_cards(equipment_count)
+        if holidays is not None:
+            self.calendar_item = self.canvas.create_text(
+                32, height - 26, text="공휴일 조회 중…", anchor="w", fill="#cbd5e1",
+                font=("Malgun Gothic", 10),
+            )
 
-    def _draw_floor_plan(self, equipment_count):
-        """운동기구 개수에 맞춰 간단한 헬스장 평면도와 상태 표시 요소를 그림."""
-        self.canvas.create_rectangle(36, 36, 684, 424, outline="#9aa4af", width=3)
-        self.canvas.create_line(36, 118, 684, 118, fill="#c3cad2", width=2)
+    def _draw_equipment_cards(self, equipment_count):
+        """운동 기구마다 상태, 점유 확률, 확정 대기 시간을 표시한다."""
         self.canvas.create_text(
-            58,
-            76,
-            text="Gym Floor",
-            anchor="w",
-            fill="#263238",
-            font=("Arial", 18, "bold"),
+            32, 37, text="기구 사용 현황", anchor="w", fill="#f8fafc",
+            font=("Malgun Gothic", 22, "bold"),
         )
-
-        if equipment_count <= 0:
-            self.canvas.create_text(
-                360,
-                245,
-                text="No ROI",
-                fill="#64748b",
-                font=("Arial", 18, "bold"),
-            )
-            return
-
-        columns = min(3, equipment_count)
-        rows = (equipment_count + columns - 1) // columns
-        cell_width = 600 / columns
-        cell_height = 270 / rows
-        start_x = 70
-        start_y = 145
-
+        self.canvas.create_text(
+            32, 82, text=f"카메라 영역 {equipment_count}개  ·  LED 연동 최대 {LED_EQUIPMENT_COUNT}개",
+            anchor="w", fill="#94a3b8", font=("Malgun Gothic", 10),
+        )
+        self.canvas.create_line(32, 108, 688, 108, fill="#334155")
         for idx in range(equipment_count):
-            col = idx % columns
-            row = idx // columns
-            x = start_x + col * cell_width
-            y = start_y + row * cell_height
-
+            row, column = divmod(idx, 3)
+            x = 32 + column * 222
+            y = 130 + row * 117
             self.canvas.create_rectangle(
-                x,
-                y,
-                x + 145,
-                y + 84,
-                fill="#ffffff",
-                outline="#d5dbe3",
-                width=2,
+                x, y, x + 212, y + 106, fill="#1e293b", outline="#334155",
             )
-            self.canvas.create_rectangle(
-                x + 18,
-                y + 24,
-                x + 110,
-                y + 58,
-                fill="#e8edf2",
-                outline="#b8c1cc",
-                width=2,
-            )
-            status_item = self.canvas.create_oval(
-                x + 104,
-                y + 18,
-                x + 132,
-                y + 46,
-                fill="#22c55e",
-                outline="#15803d",
-                width=2,
+            self.status_items.append(self.canvas.create_oval(
+                x + 16, y + 18, x + 26, y + 28, fill="#4ade80", outline="",
+            ))
+            self.status_text_items.append(self.canvas.create_text(
+                x + 34, y + 24, text="사용 가능", anchor="w", fill="#4ade80",
+                font=("Malgun Gothic", 10, "bold"),
+            ))
+            device_type = "LED" if idx < LED_EQUIPMENT_COUNT else "화면"
+            self.canvas.create_text(
+                x + 194, y + 24, text=device_type, anchor="e", fill="#94a3b8",
+                font=("Malgun Gothic", 9),
             )
             self.canvas.create_text(
-                x + 18,
-                y + 10,
-                text=f"Gym_{idx + 1}",
-                anchor="w",
-                fill="#263238",
-                font=("Arial", 11, "bold"),
+                x + 16, y + 52, text=f"기구 {idx + 1}", anchor="w", fill="#f8fafc",
+                font=("Malgun Gothic", 13, "bold"),
             )
-            detail_item = self.canvas.create_text(
-                x + 18,
-                y + 68,
-                text="Empty | AI 0%",
-                anchor="w",
-                fill="#334155",
-                font=("Arial", 10),
-            )
-            timer_item = self.canvas.create_text(
-                x + 104,
-                y + 68,
-                text="",
-                anchor="w",
-                fill="#b45309",
-                font=("Arial", 10, "bold"),
-            )
-
-            self.status_items.append(status_item)
-            self.detail_items.append(detail_item)
-            self.timer_items.append(timer_item)
+            self.detail_items.append(self.canvas.create_text(
+                x + 16, y + 76, text="점유 확률 —", anchor="w", fill="#cbd5e1",
+                font=("Malgun Gothic", 9),
+            ))
+            self.timer_items.append(self.canvas.create_text(
+                x + 194, y + 92, text="", anchor="e", fill="#fbbf24",
+                font=("Malgun Gothic", 9, "bold"),
+            ))
 
     def update_equipment(
         self,
@@ -676,18 +651,18 @@ class GymDashboard:
             return
 
         is_occupied = confirmed_status == 1
-        fill = "#ef4444" if is_occupied else "#22c55e"
-        outline = "#b91c1c" if is_occupied else "#15803d"
-        status_text = "Occupied" if is_occupied else "Empty"
+        fill = "#f87171" if is_occupied else "#4ade80"
+        status_text = "사용 중" if is_occupied else "사용 가능"
         timer_text = ""
 
         if transition_label and elapsed_seconds > 0:
-            timer_text = f"{transition_label} {elapsed_seconds:.1f}/{confirm_seconds:.0f}s"
+            timer_text = f"확정 대기 {elapsed_seconds:.1f}/{confirm_seconds:.0f}초"
 
-        self.canvas.itemconfig(self.status_items[idx], fill=fill, outline=outline)
+        self.canvas.itemconfig(self.status_items[idx], fill=fill)
+        self.canvas.itemconfig(self.status_text_items[idx], text=status_text, fill=fill)
         self.canvas.itemconfig(
             self.detail_items[idx],
-            text=f"{status_text} | AI {int(occupied_prob * 100)}%",
+            text=f"점유 확률 {int(occupied_prob * 100)}%",
         )
         self.canvas.itemconfig(self.timer_items[idx], text=timer_text)
 
@@ -697,9 +672,12 @@ class GymDashboard:
             return False
 
         try:
+            if self.holidays is not None and self.holidays.done():
+                self.canvas.itemconfig(self.calendar_item, text=self.holidays.result())
+                self.holidays = None
             self.root.update_idletasks()
             self.root.update()
-            return True
+            return self.is_open
         except tk.TclError:
             self.is_open = False
             return False
@@ -717,395 +695,248 @@ class GymDashboard:
 
 
 def run_startup_check():
-    """모델, 라벨, 카메라 후보, 시리얼 후보가 정상인지 시작 전 점검하는 함수."""
+    """모델을 불러와 한 번 추론하고 감지된 장치와 설정을 출력한다."""
     print("[정보] 실행 환경을 점검합니다.")
-    with open(os.devnull, "w", encoding="utf-8") as devnull:
-        with contextlib.redirect_stderr(devnull):
-            check_model = load_model(prepare_model_path(BASE_DIR / "keras_model.h5"), compile=False)
-    check_class_names = load_class_names(BASE_DIR / "labels.txt")
-    validate_model_and_labels(check_model, check_class_names)
-    check_occupied_index = find_label_index(check_class_names, "Occupied")
-    serial_ports = get_serial_ports()
-    print(f"[정보] 모델 입력/출력: {check_model.input_shape} -> {check_model.output_shape}")
-    print(f"[정보] 라벨 목록: {check_class_names}")
-    print(f"[정보] Occupied 클래스 index: {check_occupied_index}")
-    print(f"[정보] ROI 최대 개수: {ROI_MAX_COUNT}")
-    print(f"[정보] LED 제어 ROI: 1~{LED_EQUIPMENT_COUNT}번만 Arduino로 전송")
-    print(f"[정보] 카메라 시도 순서: {CAMERA_INDEXES}")
-    directshow_devices = get_directshow_camera_devices()
-    if directshow_devices:
-        for device_index, device_name in enumerate(directshow_devices):
-            print(f"[정보] DirectShow 카메라 {device_index}: {device_name}")
-    else:
-        print("[경고] DirectShow 카메라 장치 이름 목록을 읽지 못했습니다.")
-    print(f"[정보] 시리얼 사용 여부: {ENABLE_SERIAL}, 설정 포트: {SERIAL_PORT}, 우선 포트: {SERIAL_PREFERRED_PORT}, baud: {SERIAL_BAUD}")
-    if serial_ports:
-        for port_info in serial_ports:
-            print(f"[정보] 감지된 시리얼 포트: {port_info.device} | {port_info.description}")
-        print(f"[정보] 시리얼 연결 후보 순서: {get_serial_port_candidates()}")
-    else:
-        print("[경고] 현재 감지된 시리얼/블루투스 포트가 없습니다.")
-    print("[정보] 실행 환경 점검 완료")
+    model, labels, occupied_index = load_classifier()
+    sample = np.zeros((224, 224, 3), dtype=np.uint8)
+    classify_roi(model, sample)
+
+    print(f"[정보] 모델 입력/출력: {model.input_shape} -> {model.output_shape}")
+    print(f"[정보] 라벨 목록: {labels}")
+    print(f"[정보] 샘플 추론 성공 · Occupied 클래스 index: {occupied_index}")
+    print(f"[정보] ROI 최대 {ROI_MAX_COUNT}개 · LED 연동 최대 {LED_EQUIPMENT_COUNT}개")
+
+    devices = get_directshow_camera_devices()
+    print(f"[정보] 카메라 시도 순서: {parse_camera_indexes(devices)}")
+    for index, name in enumerate(devices):
+        print(f"[정보] DirectShow 카메라 {index}: {name}")
+
+    print(f"[정보] 시리얼 사용 여부: {ENABLE_SERIAL}, 설정 포트: {SERIAL_PORT}, baud: {SERIAL_BAUD}")
+    for port in get_serial_ports():
+        print(f"[정보] 감지된 시리얼 포트: {port.device} | {port.description}")
+    print(f"[정보] 시리얼 연결 후보 순서: {get_serial_port_candidates()}")
+    return 0
 
 
 def run_camera_check():
-    """카메라를 실제로 열고 프레임을 읽을 수 있는지 확인하는 함수."""
-    print("[정보] 카메라 연결을 점검합니다.")
+    """카메라가 유효한 프레임을 제공하는지 확인한다."""
     cap = open_camera()
     if cap is None:
-        print("[오류] 사용 가능한 카메라를 찾지 못했습니다.")
-        sys.exit(1)
-
-    frame = read_camera_frame(cap)
-    if frame is None:
-        print("[오류] 카메라는 열렸지만 프레임을 읽지 못했습니다.")
-        cap.release()
-        sys.exit(1)
-
-    print(f"[정보] 카메라 프레임 확인 완료: shape={frame.shape}")
+        print("[오류] 사용 가능한 카메라를 열 수 없습니다.")
+        return 1
     cap.release()
-    cv2.destroyAllWindows()
-    print("[정보] 카메라 점검 완료")
+    print("[정보] 카메라 프레임 확인 완료")
+    return 0
 
 
 def run_serial_check():
-    """감지된 COM 포트와 Windows 포트 기록을 확인하고 연결 테스트를 수행하는 함수."""
+    """시리얼 후보 목록을 출력하고 포트가 열리는지 확인한다."""
     print("[정보] 블루투스/아두이노 시리얼 연결을 점검합니다.")
-    present_ports = get_serial_ports()
-    if present_ports:
-        for port_info in present_ports:
-            print(f"[정보] 현재 사용 가능한 포트: {port_info.device} | {port_info.description} | {port_info.hwid}")
-    else:
-        print("[경고] 현재 사용 가능한 COM 포트가 없습니다.")
+    for port in get_serial_ports():
+        print(f"[정보] 현재 사용 가능한 포트: {port.device} | {port.description}")
 
-    known_records = get_windows_port_device_records()
-    if known_records:
-        for record in known_records:
-            print(
-                "[정보] Windows 포트 장치 기록: "
-                f"{record.get('Status')} | {record.get('FriendlyName')} | {record.get('InstanceId')}"
-            )
-    else:
-        print("[정보] Windows 포트 장치 기록도 없습니다.")
+    for record in get_windows_port_device_records():
+        print(f"[정보] Windows 포트 기록: {record.get('Status')} | {record.get('FriendlyName')}")
 
-    candidates = get_serial_port_candidates()
-    for candidate in candidates:
+    for candidate in get_serial_port_candidates():
         try:
-            serial_port = serial.Serial(candidate, SERIAL_BAUD, timeout=1)
-            serial_port.close()
-            print(f"[정보] 연결 테스트 성공: {candidate} @ {SERIAL_BAUD}")
-            return
-        except Exception as exc:
+            with serial.Serial(candidate, SERIAL_BAUD, timeout=1):
+                print(f"[정보] 포트 열기 성공: {candidate} @ {SERIAL_BAUD}")
+            return 0
+        except (OSError, ValueError) as exc:
             print(f"[오류] 연결 테스트 실패: {candidate} @ {SERIAL_BAUD} | {exc}")
 
-    print("[안내] COM9 기록은 있어도 Status가 Unknown이면 현재 연결된 포트가 아닙니다.")
-    print("[안내] HC-06 전원/페어링/Windows Bluetooth COM 포트 생성을 확인한 뒤 다시 실행하세요.")
+    print("[안내] Arduino USB 연결 또는 HC-06 페어링과 송신(Outgoing) COM 포트를 확인하세요.")
+    return 1
 
 
 def run_led_test():
-    """Arduino LED에 여러 S: 패턴을 보내 실제 점등 테스트를 수행하는 함수."""
-    print("[정보] Arduino LED 4세트 테스트를 시작합니다.")
-    port = detect_serial_port()
-    if not port:
-        print("[오류] 테스트할 시리얼 포트를 찾지 못했습니다.")
-        sys.exit(1)
+    """LED 패턴을 전송한다. 명령 전송 후 실제 점등은 육안으로 확인한다."""
+    patterns = ("1000", "0100", "0010", "0001", "1010", "0101", "0000")
+    for port in get_serial_port_candidates():
+        try:
+            connection = serial.Serial(port, SERIAL_BAUD, timeout=0.2, write_timeout=1)
+        except (OSError, ValueError) as exc:
+            print(f"[오류] 포트를 열 수 없습니다: {port} @ {SERIAL_BAUD} | {exc}")
+            continue
 
-    patterns = ["S:1000", "S:0100", "S:0010", "S:0001", "S:1010", "S:0101", "S:0000"]
+        try:
+            with connection:
+                time.sleep(2)
+                for pattern in patterns:
+                    BluetoothSerialBridge._write_command(connection, f"S:{pattern}")
+                    deadline = time.monotonic() + 0.5
+                    while time.monotonic() < deadline:
+                        line = connection.readline()
+                        if line:
+                            print(f"[RX-TEST] {line.decode(errors='replace').rstrip()}")
+                    time.sleep(0.4)
+        except OSError as exc:
+            print(f"[오류] LED 테스트 실패: {port} @ {SERIAL_BAUD} | {exc}")
+            return 1
+
+        print("[정보] LED 테스트 명령 전송 완료. 각 LED의 점등을 확인하세요.")
+        return 0
+
+    print("[오류] 테스트할 시리얼 포트를 열 수 없습니다.")
+    return 1
+
+
+def select_rois(cap):
+    """영상에서 운동 기구가 있는 사각형을 최대 설정 개수만큼 선택한다."""
+    window = "Select ROI (Space/Enter to save, c to finish)"
+    print(f"[안내] 기구 영역을 순서대로 드래그하세요. 최대 {ROI_MAX_COUNT}개까지 선택할 수 있습니다.")
+    print("[안내] Space 또는 Enter로 저장합니다. 영역을 저장한 뒤 c를 누르면 선택을 마칩니다.")
+    print(f"[안내] 처음 최대 {LED_EQUIPMENT_COUNT}개는 Arduino LED와 대응합니다.")
+    rois = []
     try:
-        serial_port = serial.Serial(port, SERIAL_BAUD, timeout=0.2)
-        time.sleep(2)
-        for command in patterns:
-            serial_port.write(f"{command}\n".encode("ascii"))
-            print(f"[TX-TEST] {command}")
+        for _ in range(ROI_MAX_COUNT):
+            frame = read_camera_frame(cap)
+            if frame is None:
+                raise RuntimeError("ROI를 선택하는 중 카메라 프레임을 읽을 수 없습니다.")
 
-            deadline = time.monotonic() + 0.5
-            while time.monotonic() < deadline:
-                line = serial_port.readline()
-                if line:
-                    print(f"[RX-TEST] {line.decode(errors='ignore').rstrip()}")
-            time.sleep(0.4)
-        serial_port.close()
-        print("[정보] LED 테스트 명령 전송 완료")
-    except Exception as exc:
-        print(f"[오류] LED 테스트 실패: {port} @ {SERIAL_BAUD} | {exc}")
-        sys.exit(1)
+            roi = cv2.selectROI(window, frame, showCrosshair=False, fromCenter=False)
+            if roi[2] <= 0 or roi[3] <= 0:
+                break
+            rois.append(roi)
+            print(f"[정보] 기구 {len(rois)}번 영역 설정 완료: {roi}")
+    finally:
+        try:
+            cv2.destroyWindow(window)
+        except cv2.error:
+            pass
 
-
-def run_ai_monitor():
-    """모델 로드, ROI 선택, 실시간 예측, GUI 표시, Arduino 전송을 실행하는 함수."""
-    # ==========================================
-    # [환경 세팅] AI 모델 및 라벨 로드
-    # ==========================================
-    print("[정보] AI 모델을 로딩 중입니다. 잠시만 기다려 주세요...")
-    # model = load_model("keras_model.h5", compile=False)  # 일반적인 로드 방식
-    # 윈도우 환경 및 구버전 텐서플로우 호환성을 위한 가장 안전한 모델 로드 방식 적용:
-    with open(os.devnull, "w", encoding="utf-8") as devnull:
-        with contextlib.redirect_stderr(devnull):
-            model = load_model(prepare_model_path(BASE_DIR / "keras_model.h5"), compile=False)
-    class_names = load_class_names(BASE_DIR / "labels.txt")
-    validate_model_and_labels(model, class_names)
-    occupied_class_index = find_label_index(class_names, "Occupied")
-    print("[정보] AI 모델 및 라벨 로드 완료")
-    print(f"[정보] 탐지 클래스 목록: {class_names}\n")
-
-    # ==========================================
-    # 1. 카메라 연결 (USB 웹캠 index 입력, 보통 0 또는 1)
-    # ==========================================
-    cap = open_camera()
-
-    if cap is None:
-        print("[오류] 카메라를 열 수 없습니다. 연결 상태와 카메라 index를 확인하세요.")
-        sys.exit()
-
-    print("--- [스마트 헬스장] ROI 설정 및 실시간 AI 탐지 프로세스 시작 ---")
-    print(f"1. 마우스로 운동 기구 영역을 순서대로 드래그하세요. 최대 {ROI_MAX_COUNT}개까지 저장됩니다.")
-    print("2. 드래그 후 'Space' 또는 'Enter'를 누르면 해당 영역이 저장됩니다.")
-    print(f"3. ROI 1~{LED_EQUIPMENT_COUNT} 상태만 Arduino LED {LED_EQUIPMENT_COUNT}세트로 전송됩니다. Empty=초록, Occupied=빨강")
-    print(f"4. ROI {LED_EQUIPMENT_COUNT + 1}~{ROI_MAX_COUNT}은 화면/AI 모니터링만 하고 LED에는 반영하지 않습니다.")
-
-    rois = []  # 지정된 ROI 좌표 (x, y, w, h)들을 저장할 리스트
-
-    # 다중 ROI 지정 루프
-    while True:
-        roi_frame = read_camera_frame(cap)
-        if roi_frame is None:
-            print("[오류] 카메라 프레임을 읽을 수 없습니다. 다른 프로그램이 카메라를 사용 중인지 확인하세요.")
-            break
-
-        rect = cv2.selectROI("Select ROI (Press Space/Enter to save, Esc to finish)", roi_frame, False)
-        
-        # rect 구조: (x, y, w, h)
-        if rect[2] > 0 and rect[3] > 0:  # 크기가 0이 아닌 정상적인 사각형인 경우
-            rois.append(rect)
-            print(f"[정보] 기구 {len(rois)}번 설정 완료: {rect}")
-        else:
-            if rois:
-                print(f"[정보] ROI 선택을 종료합니다. 현재 ROI 개수: {len(rois)}")
-            else:
-                print("[정보] ROI 선택이 취소되어 프로그램을 종료합니다.")
-            break
-            
-        if len(rois) == ROI_MAX_COUNT:
-            print(f"\n[정보] 최대 {ROI_MAX_COUNT}개의 운동 기구 영역 설정이 완료되었습니다.")
-            print("바로 실시간 AI 감지를 시작합니다.\n")
-            break
-
-    try:
-        cv2.destroyWindow("Select ROI (Press Space/Enter to save, Esc to finish)")
-    except cv2.error:
-        pass
-
-    if not rois:
-        print("ROI가 지정되지 않아 프로그램을 종료합니다.")
-        cap.release()
-        cv2.destroyAllWindows()
-        sys.exit()
-
-    occupied_start_times = [None] * len(rois)
-    empty_start_times = [None] * len(rois)
-    confirmed_statuses = [0] * len(rois)
-    last_reported_statuses = confirmed_statuses.copy()
-    last_sent_statuses = None
-    roi_error_reported = [False] * len(rois)
-    dashboard = GymDashboard(len(rois))
-    app_stop_event = threading.Event()
-    serial_bridge = None
-
-    if ENABLE_SERIAL:
-        serial_bridge = BluetoothSerialBridge(SERIAL_PORT, SERIAL_BAUD, SERIAL_RECONNECT_DELAY)
-        serial_bridge.start()
-        print(f"[정보] 블루투스/아두이노 시리얼 연결 모드: {SERIAL_PORT} (preferred={SERIAL_PREFERRED_PORT})")
-    else:
-        print("[정보] ENABLE_SERIAL=0 설정으로 블루투스/아두이노 시리얼 전송을 비활성화했습니다.")
-
-    if ENABLE_SERIAL and ENABLE_SERIAL_CONSOLE and serial_bridge is not None:
-        serial_bridge.start_console(on_exit=app_stop_event.set)
+    return rois
 
 
-    # ==========================================
-    # 2. 실시간 AI 예측 및 모니터링 루프
-    # ==========================================
-    print("[정보] 실시간 AI 모니터링을 시작합니다. 종료하려면 영상 창에서 'q'를 누르세요.")
+def monitor_frames(cap, rois, classifier, dashboard, serial_bridge, stop_event):
+    """실시간 분류와 연속 감지 시간에 따른 상태 변경을 화면과 LED에 반영한다."""
+    model, labels, occupied_index = classifier
+    statuses = [0] * len(rois)
+    transition_starts = [None] * len(rois)
+    prediction_errors = [False] * len(rois)
+    last_led_statuses = None
+    print("[정보] 모니터링을 시작합니다. 영상 창에서 q를 누르거나 대시보드를 닫으면 종료됩니다.")
 
-    while dashboard.pump() and not app_stop_event.is_set():
+    while dashboard.pump() and not stop_event.is_set():
         frame = read_camera_frame(cap, attempts=3, delay=0.02)
         if frame is None:
-            print("[오류] 프레임을 가져올 수 없습니다.")
-            break
-
-        # 원본 복사본 (화면에 사각형 가이드와 예측 텍스트를 그리기 위함)
+            raise RuntimeError("모니터링 중 카메라 프레임을 읽을 수 없습니다.")
         display_frame = frame.copy()
 
-        # 저장된 ROI들을 순회하며 크롭 후 AI 예측 실행
         for idx, (x, y, w, h) in enumerate(rois):
-            # [핵심] 이미지 크롭 (넘파이 슬라이싱 [y:y+h, x:x+w])
-            crop_img = frame[y:y+h, x:x+w]
-            
-            if crop_img.size == 0:
+            try:
+                probabilities = classify_roi(model, frame[y:y + h, x:x + w])
+            except (ValueError, cv2.error) as exc:
+                transition_starts[idx] = None
+                if not prediction_errors[idx]:
+                    print(f"[경고] 기구 {idx + 1} 영역 처리 실패: {exc}")
+                    prediction_errors[idx] = True
+                cv2.rectangle(display_frame, (x, y), (x + w, y + h), (255, 0, 0), 1)
                 continue
 
-            try:
-                # ------------------------------------------
-                # [AI 전처리] Teachable Machine 규격에 맞추기 (224x224)
-                # ------------------------------------------
-                # OpenCV 부모 이미지를 PIL 이미지로 변환
-                rgb_img = cv2.cvtColor(crop_img, cv2.COLOR_BGR2RGB)
-                pil_img = Image.fromarray(rgb_img)
-                
-                # 이미지 크기를 224x224로 리사이즈 및 중앙 크롭
-                size = (224, 224)
-                pil_img = ImageOps.fit(pil_img, size, Image.Resampling.LANCZOS)
-                
-                # 이미지를 넘파이 배열로 변환 후 정규화 (-1 ~ 1 방식)
-                img_array = np.asarray(pil_img)
-                normalized_img_array = (img_array.astype(np.float32) / 127.5) - 1.0
-                
-                # AI 모델 입력 규격에 맞게 차원 확장 (1, 224, 224, 3)
-                data = np.expand_dims(normalized_img_array, axis=0)
-
-                # ------------------------------------------
-                # [AI 예측] 모델에 넣어 결과 도출
-                # ------------------------------------------
-                prediction = model.predict(data, verbose=0)
-                roi_error_reported[idx] = False
-                prediction_values = prediction[0]
-                index = int(np.argmax(prediction_values))
-                class_name = class_names[index]
-                confidence_score = float(prediction_values[index])
-                occupied_prob = float(prediction_values[occupied_class_index])
-
-                # labels.txt의 "0 Empty" 에서 숫자 뒤의 실제 글자만 추출
-                raw_status = get_label_name(class_name)
-                raw_percent = int(confidence_score * 100)
-                occupied_percent = int(occupied_prob * 100)
-
+            prediction_errors[idx] = False
+            occupied_prob = float(probabilities[occupied_index])
+            detected_status = int(occupied_prob >= OCCUPIED_THRESHOLD)
+            transition_label = None
+            elapsed = 0.0
+            required = OCCUPIED_CONFIRM_SECONDS if detected_status else EMPTY_CONFIRM_SECONDS
+            if detected_status == statuses[idx]:
+                transition_starts[idx] = None
+            else:
                 now = time.monotonic()
-                is_ai_occupied = occupied_prob >= OCCUPIED_THRESHOLD
-                transition_label = None
-                transition_elapsed = 0.0
-                transition_seconds = 0.0
-
-                if confirmed_statuses[idx] == 0:
-                    empty_start_times[idx] = None
-                    if is_ai_occupied:
-                        if occupied_start_times[idx] is None:
-                            occupied_start_times[idx] = now
-                        transition_elapsed = now - occupied_start_times[idx]
-                        transition_seconds = OCCUPIED_CONFIRM_SECONDS
-                        transition_label = "Occ"
-
-                        if transition_elapsed >= OCCUPIED_CONFIRM_SECONDS:
-                            confirmed_statuses[idx] = 1
-                            occupied_start_times[idx] = None
-                            transition_label = None
-                            transition_elapsed = 0.0
-                            transition_seconds = 0.0
-                    else:
-                        occupied_start_times[idx] = None
+                if transition_starts[idx] is None:
+                    transition_starts[idx] = now
+                elapsed = now - transition_starts[idx]
+                target = "Occupied" if detected_status else "Empty"
+                if elapsed >= required:
+                    statuses[idx] = detected_status
+                    transition_starts[idx] = None
+                    print(f"Gym_{idx + 1} Status {detected_status} ({target})")
                 else:
-                    occupied_start_times[idx] = None
-                    if is_ai_occupied:
-                        empty_start_times[idx] = None
-                    else:
-                        if empty_start_times[idx] is None:
-                            empty_start_times[idx] = now
-                        transition_elapsed = now - empty_start_times[idx]
-                        transition_seconds = EMPTY_CONFIRM_SECONDS
-                        transition_label = "Empty"
+                    transition_label = target
 
-                        if transition_elapsed >= EMPTY_CONFIRM_SECONDS:
-                            confirmed_statuses[idx] = 0
-                            empty_start_times[idx] = None
-                            transition_label = None
-                            transition_elapsed = 0.0
-                            transition_seconds = 0.0
+            dashboard.update_equipment(idx, statuses[idx], occupied_prob, transition_label, elapsed, required)
+            color = (0, 0, 255) if statuses[idx] else (0, 255, 0)
+            status = "Occupied" if statuses[idx] else "Empty"
+            timer = f" | {transition_label} {elapsed:.1f}/{required:.0f}s" if transition_label else ""
+            text = f"Gym_{idx + 1}: {status} | AI Occ {int(occupied_prob * 100)}%{timer}"
+            best = int(np.argmax(probabilities))
+            raw_text = f"Raw: {get_label_name(labels[best])} {int(probabilities[best] * 100)}%"
+            cv2.rectangle(display_frame, (x, y), (x + w, y + h), color, 2)
+            cv2.putText(display_frame, text, (x, max(y - 10, 20)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
+            cv2.putText(display_frame, raw_text, (x, y + h + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1)
 
-                confirmed_status = "Occupied" if confirmed_statuses[idx] == 1 else "Empty"
-                dashboard.update_equipment(
-                    idx,
-                    confirmed_statuses[idx],
-                    occupied_prob,
-                    transition_label,
-                    transition_elapsed,
-                    transition_seconds,
-                )
+        led_statuses = statuses[:LED_EQUIPMENT_COUNT]
+        if serial_bridge is not None and led_statuses != last_led_statuses:
+            serial_bridge.send_states(led_statuses)
+            last_led_statuses = led_statuses
 
-                if confirmed_statuses[idx] != last_reported_statuses[idx]:
-                    print(f"Gym_{idx+1} Status {confirmed_statuses[idx]} ({confirmed_status})")
-                    last_reported_statuses[idx] = confirmed_statuses[idx]
-
-                # ------------------------------------------
-                # [화면 표시] 분석 결과에 따른 시각화 효과
-                # ------------------------------------------
-                # 10초 필터링 후 Occupied가 확정되면 빨간색, 아니면 초록색
-                if confirmed_status == "Occupied":
-                    color = (0, 0, 255)    # BGR: 빨간색
-                else:
-                    color = (0, 255, 0)    # BGR: 초록색
-
-                # 화면에 기구 구역 사각형 그리기
-                cv2.rectangle(display_frame, (x, y), (x + w, y + h), color, 2)
-                
-                # 박스 상단에는 확정 상태와 Occupied 확률, 하단에는 원본 AI 예측을 표시
-                timer_text = ""
-                if transition_label and transition_elapsed > 0:
-                    timer_text = f" {transition_label} {transition_elapsed:.1f}/{transition_seconds:.0f}s"
-
-                text_y = max(y - 10, 20)
-                text = f"Gym_{idx+1}: {confirmed_status} | AI Occ {occupied_percent}%{timer_text}"
-                cv2.putText(display_frame, text, (x, text_y), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
-
-                raw_text = f"Raw: {raw_status} {raw_percent}%"
-                cv2.putText(display_frame, raw_text, (x, y + h + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1)
-
-            except Exception as e:
-                # 에러 발생 시 다운되지 않도록 예외 처리 후 기본 사각형 출력
-                if not roi_error_reported[idx]:
-                    print(f"[경고] Gym_{idx+1} ROI 처리 중 오류가 발생했습니다: {e}")
-                    roi_error_reported[idx] = True
-                cv2.rectangle(display_frame, (x, y), (x + w, y + h), (255, 0, 0), 1)
-
-        led_statuses = confirmed_statuses[:LED_EQUIPMENT_COUNT]
-        if serial_bridge is not None and led_statuses != last_sent_statuses:
-            serial_bridge.send_states(confirmed_statuses)
-            last_sent_statuses = led_statuses.copy()
-
-        # 전체 모니터링 통합 화면 표시
         cv2.imshow("Gym AI Real-time Monitoring", display_frame)
-
-        # 'q'를 누르면 프로그램 종료
-        if cv2.waitKey(1) & 0xFF == ord('q'):
-            print("\n[정보] 모니터링 프로그램을 안전하게 종료합니다.")
-            app_stop_event.set()
-            dashboard.close()
+        if cv2.waitKey(1) & 0xFF == ord("q"):
             break
 
-    cap.release()
-    dashboard.close()
-    if serial_bridge is not None:
-        serial_bridge.stop()
-    cv2.destroyAllWindows()
+
+def run_ai_monitor(show_holidays=False):
+    """모델과 장치를 준비하고, 종료 경로에 관계없이 자원을 정리한다."""
+    print("[정보] AI 모델을 불러오는 중입니다.")
+    classifier = load_classifier()
+    cap = open_camera()
+    if cap is None:
+        print("[오류] 카메라를 열 수 없습니다. 연결과 카메라 index를 확인하세요.")
+        return 1
+
+    dashboard = None
+    serial_bridge = None
+    try:
+        rois = select_rois(cap)
+        if not rois:
+            print("[정보] 선택한 영역이 없어 종료합니다.")
+            return 0
+
+        holidays = None
+        if show_holidays:
+            holidays = Future()
+            threading.Thread(target=lambda: holidays.set_result(holiday_summary()), daemon=True).start()
+        dashboard = GymDashboard(len(rois), holidays)
+        stop_event = threading.Event()
+        if ENABLE_SERIAL:
+            serial_bridge = BluetoothSerialBridge(SERIAL_PORT, SERIAL_BAUD, SERIAL_RECONNECT_DELAY)
+            serial_bridge.start()
+            if ENABLE_SERIAL_CONSOLE:
+                serial_bridge.start_console(on_exit=stop_event.set)
+
+        monitor_frames(cap, rois, classifier, dashboard, serial_bridge, stop_event)
+        return 0
+    finally:
+        if serial_bridge is not None:
+            serial_bridge.stop()
+        if dashboard is not None:
+            dashboard.close()
+        cap.release()
+        cv2.destroyAllWindows()
 
 
 def main(argv=None):
-    """명령행 옵션을 해석해 점검 모드 또는 실시간 모니터링 모드를 실행하는 함수."""
-    args = sys.argv[1:] if argv is None else list(argv)
-
-    if "--check" in args:
-        run_startup_check()
-        return 0
-
-    if "--camera-check" in args:
-        run_camera_check()
-        return 0
-
-    if "--serial-check" in args:
-        run_serial_check()
-        return 0
-
-    if "--led-test" in args:
-        run_led_test()
-        return 0
-
-    run_ai_monitor()
-    return 0
+    """명령행 옵션을 해석해 점검 모드 또는 실시간 모니터링을 실행한다."""
+    parser = argparse.ArgumentParser(description="Project F 스마트 헬스장 기구 모니터")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--check", action="store_true", help="모델·라벨·샘플 추론 및 장치 목록 점검")
+    modes.add_argument("--camera-check", action="store_true", help="카메라 연결과 프레임 수신 점검")
+    modes.add_argument("--serial-check", action="store_true", help="COM 포트 목록과 포트 열기 점검")
+    modes.add_argument("--led-test", action="store_true", help="Arduino에 LED 점등 패턴 전송")
+    modes.add_argument("--holiday-calendar", action="store_true", help="모니터링 중 한국 공휴일 표시")
+    args = parser.parse_args(argv)
+    try:
+        if args.check:
+            return run_startup_check()
+        if args.camera_check:
+            return run_camera_check()
+        if args.serial_check:
+            return run_serial_check()
+        if args.led_test:
+            return run_led_test()
+        return run_ai_monitor(show_holidays=args.holiday_calendar)
+    except (OSError, RuntimeError, cv2.error, tk.TclError) as exc:
+        print(f"[오류] {exc}")
+        return 1

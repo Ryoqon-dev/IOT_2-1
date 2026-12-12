@@ -31,21 +31,24 @@ const byte BT_RX_PIN = 11;
 const byte BT_TX_PIN = 12;
 SoftwareSerial BTSerial(BT_RX_PIN, BT_TX_PIN);
 
-char usbBuffer[24];
-char btBuffer[24];
-byte usbLen = 0;
-byte btLen = 0;
-unsigned long usbLastByteAt = 0;
-unsigned long btLastByteAt = 0;
+struct CommandBuffer {
+  char text[24];
+  byte length;
+  bool discarding;
+  unsigned long lastByteAt;
+};
+
+CommandBuffer usbBuffer = {};
+CommandBuffer btBuffer = {};
 
 void setEquipment(byte index, byte occupied);
 void setAll(byte occupied);
 void handleCommand(char *cmd);
-void readStream(Stream &stream, char *buffer, byte &length, unsigned long &lastByteAt);
-void flushCommand(char *buffer, byte &length);
+void readStream(Stream &stream, CommandBuffer &buffer);
+void flushCommand(CommandBuffer &buffer);
 void trimCommand(char *cmd);
-bool startsWith(const char *text, const char *prefix);
-int findChar(const char *text, char target);
+bool applyStates(const char *states);
+bool applySingle(const char *command);
 
 void setEquipment(byte index, byte occupied) {
   if (index >= EQUIPMENT_COUNT) return;
@@ -92,87 +95,74 @@ void handleCommand(char *cmd) {
     }
   }
 
-  if (startsWith(cmd, "ALL:")) {
-    if (cmd[4] == '0' || cmd[4] == '1') {
-      setAll(cmd[4] == '1');
-    }
+  if (strcmp(cmd, "ALL:0") == 0 || strcmp(cmd, "ALL:1") == 0) {
+    setAll(cmd[4] == '1');
     return;
   }
 
-  if (startsWith(cmd, "S:")) {
-    for (byte i = 0; i < EQUIPMENT_COUNT && cmd[i + 2] != '\0'; i++) {
-      if (cmd[i + 2] == '0' || cmd[i + 2] == '1') {
-        setEquipment(i, cmd[i + 2] == '1');
-      }
-    }
-    return;
-  }
-
-  if (cmd[0] == 'E') {
-    int separator = findChar(cmd, ':');
-    if (separator > 1 && (cmd[separator + 1] == '0' || cmd[separator + 1] == '1')) {
-      byte index = (byte)atoi(cmd + 1);
-      setEquipment(index, cmd[separator + 1] == '1');
-      return;
-    }
-  }
-
-  int separator = findChar(cmd, ':');
-  if (separator > 0 && (cmd[separator + 1] == '0' || cmd[separator + 1] == '1')) {
-    byte index = (byte)atoi(cmd);
-    setEquipment(index, cmd[separator + 1] == '1');
-    return;
-  }
-
-  bool pure = true;
-  for (int i = 0; cmd[i] != '\0'; i++) {
-    if (cmd[i] != '0' && cmd[i] != '1') {
-      pure = false;
-      break;
-    }
-  }
-
-  if (pure) {
-    for (byte i = 0; i < EQUIPMENT_COUNT && cmd[i] != '\0'; i++) {
-      setEquipment(i, cmd[i] == '1');
-    }
-    return;
-  }
+  const char *states = strncmp(cmd, "S:", 2) == 0 ? cmd + 2 : cmd;
+  if (applyStates(states) || applySingle(cmd)) return;
 
   Serial.print("Unknown command: ");
   Serial.println(cmd);
 }
 
-void flushCommand(char *buffer, byte &length) {
-  if (length == 0) return;
-
-  buffer[length] = '\0';
-  Serial.print("Command received: ");
-  Serial.println(buffer);
-  handleCommand(buffer);
-  length = 0;
+bool applyStates(const char *states) {
+  size_t length = strlen(states);
+  if (length == 0 || length > EQUIPMENT_COUNT) return false;
+  for (byte i = 0; i < length; i++) {
+    if (states[i] != '0' && states[i] != '1') return false;
+  }
+  for (byte i = 0; i < length; i++) {
+    setEquipment(i, states[i] == '1');
+  }
+  return true;
 }
 
-void readStream(Stream &stream, char *buffer, byte &length, unsigned long &lastByteAt) {
+bool applySingle(const char *command) {
+  if (*command == 'E') command++;
+  if (*command < '0' || *command > '9') return false;
+
+  byte index = 0;
+  while (*command >= '0' && *command <= '9') {
+    index = index * 10 + (*command++ - '0');
+    if (index >= EQUIPMENT_COUNT) return false;
+  }
+  if (*command++ != ':' || (*command != '0' && *command != '1') || command[1] != '\0') {
+    return false;
+  }
+  setEquipment(index, *command == '1');
+  return true;
+}
+
+void flushCommand(CommandBuffer &buffer) {
+  if (!buffer.discarding && buffer.length > 0) {
+    buffer.text[buffer.length] = '\0';
+    handleCommand(buffer.text);
+  }
+  buffer.length = 0;
+  buffer.discarding = false;
+}
+
+void readStream(Stream &stream, CommandBuffer &buffer) {
   while (stream.available()) {
     char c = (char)stream.read();
-    lastByteAt = millis();
+    buffer.lastByteAt = millis();
 
     if (c == '\n' || c == '\r') {
-      flushCommand(buffer, length);
-      continue;
-    }
-
-    if (length < 23) {
-      buffer[length++] = c;
-    } else {
-      Serial.println("Command buffer overflow; clearing buffer.");
-      length = 0;
+      flushCommand(buffer);
+    } else if (!buffer.discarding) {
+      if (c != '\0' && buffer.length < sizeof(buffer.text) - 1) {
+        buffer.text[buffer.length++] = c;
+      } else {
+        Serial.println("Invalid or overlong command; discarding until end of line.");
+        buffer.discarding = true;
+      }
     }
   }
 
-  if (length > 0 && (millis() - lastByteAt > 50)) {
-    flushCommand(buffer, length);
+  if ((buffer.length > 0 || buffer.discarding) && millis() - buffer.lastByteAt > 50) {
+    flushCommand(buffer);
   }
 }
 
@@ -186,24 +176,10 @@ void trimCommand(char *cmd) {
     cmd[i] = '\0';
   }
 
-  int end = strlen(cmd) - 1;
-  while (end >= 0 && (cmd[end] == ' ' || cmd[end] == '\t')) {
-    cmd[end--] = '\0';
+  size_t length = strlen(cmd);
+  while (length > 0 && (cmd[length - 1] == ' ' || cmd[length - 1] == '\t')) {
+    cmd[--length] = '\0';
   }
-}
-
-bool startsWith(const char *text, const char *prefix) {
-  while (*prefix) {
-    if (*text++ != *prefix++) return false;
-  }
-  return true;
-}
-
-int findChar(const char *text, char target) {
-  for (int i = 0; text[i] != '\0'; i++) {
-    if (text[i] == target) return i;
-  }
-  return -1;
 }
 
 void setup() {
@@ -221,6 +197,6 @@ void setup() {
 }
 
 void loop() {
-  readStream(Serial, usbBuffer, usbLen, usbLastByteAt);
-  readStream(BTSerial, btBuffer, btLen, btLastByteAt);
+  readStream(Serial, usbBuffer);
+  readStream(BTSerial, btBuffer);
 }
