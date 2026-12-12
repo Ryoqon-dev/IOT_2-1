@@ -80,6 +80,7 @@ class SerialMonitoringTests(unittest.TestCase):
             "time": SimpleNamespace(monotonic=loop_times.__next__),
         }
         with patch.multiple(monitor, **api), \
+             patch.object(monitor, "print", create=True), \
              patch.object(monitor.cv2, "imshow"), \
              patch.object(monitor.cv2, "waitKey", return_value=-1), \
              patch.object(monitor.cv2, "getWindowProperty", side_effect=[1] * 6 + [0]):

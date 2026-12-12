@@ -13,6 +13,8 @@ jobs:
     name: Python tests and model
     runs-on: windows-latest
     timeout-minutes: 15
+    env:
+      PYTHONUTF8: '1'
     steps:
       - uses: actions/checkout@v7
         with:

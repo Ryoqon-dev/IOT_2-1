@@ -8,7 +8,15 @@ def run(argv=None):
 
 
 if __name__ == "__main__":
+    import os
     import sys
+
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            if not stream.isatty() and not os.environ.get("PYTHONIOENCODING"):
+                stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+            else:
+                stream.reconfigure(errors="backslashreplace")
 
     try:
         from project_f_common import ensure_project_venv
