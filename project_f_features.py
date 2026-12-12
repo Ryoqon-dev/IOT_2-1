@@ -8,6 +8,7 @@ import subprocess
 import threading
 import time
 import tkinter as tk
+import webbrowser
 from concurrent.futures import Future
 
 import cv2
@@ -34,7 +35,7 @@ from project_f_common import (
     SERIAL_PREFERRED_PORT,
     SERIAL_RECONNECT_DELAY,
 )
-from project_f_holidays import holiday_summary
+from project_f_exercise_guides import BIKE_VIDEO, WALK_VIDEO, refresh_exercise_guides
 
 try:
     from pygrabber.dshow_graph import FilterGraph
@@ -556,17 +557,20 @@ Serial commands:
 class GymDashboard:
     """Tkinter 창에 각 운동기구의 AI 감지 상태와 확정 대기 시간을 표시하는 클래스."""
 
-    def __init__(self, equipment_count, holidays=None):
+    def __init__(self, equipment_count, bike_index=None, guide_lookup=None):
         """대시보드 창과 캔버스를 만들고 운동기구 표시 영역을 초기화함."""
         self.root = tk.Tk()
         self.root.title("Project F · Gym AI Dashboard")
         self.root.configure(bg="#0f172a")
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.is_open = True
-        self.holidays = holidays
+        self.bike_index = bike_index
+        self.bike_occupied = False
+        self.guide_lookup = guide_lookup
+        self.guide_videos = {False: BIKE_VIDEO, True: WALK_VIDEO}
 
         rows = (equipment_count + 2) // 3
-        height = 154 + rows * 117 + (45 if holidays is not None else 0)
+        height = 154 + rows * 117 + (65 if bike_index is not None else 0)
         self.canvas = tk.Canvas(
             self.root,
             width=720,
@@ -588,11 +592,8 @@ class GymDashboard:
         self.detail_items = []
         self.timer_items = []
         self._draw_equipment_cards(equipment_count)
-        if holidays is not None:
-            self.calendar_item = self.canvas.create_text(
-                32, height - 26, text="공휴일 조회 중…", anchor="w", fill="#cbd5e1",
-                font=("Malgun Gothic", 10),
-            )
+        if bike_index is not None:
+            self._draw_exercise_guide(height - 72)
 
     def _draw_equipment_cards(self, equipment_count):
         """운동 기구마다 상태, 점유 확률, 확정 대기 시간을 표시한다."""
@@ -625,7 +626,9 @@ class GymDashboard:
                 font=("Malgun Gothic", 9),
             )
             self.canvas.create_text(
-                x + 16, y + 52, text=f"기구 {idx + 1}", anchor="w", fill="#f8fafc",
+                x + 16, y + 52,
+                text="실내 자전거" if idx == self.bike_index else f"기구 {idx + 1}",
+                anchor="w", fill="#f8fafc",
                 font=("Malgun Gothic", 13, "bold"),
             )
             self.detail_items.append(self.canvas.create_text(
@@ -636,6 +639,29 @@ class GymDashboard:
                 x + 194, y + 92, text="", anchor="e", fill="#fbbf24",
                 font=("Malgun Gothic", 9, "bold"),
             ))
+
+    def _draw_exercise_guide(self, y):
+        self.canvas.create_rectangle(32, y, 688, y + 52, fill="#172749", outline="#334155")
+        self.guide_caption = self.canvas.create_text(
+            48, y + 26, anchor="w", fill="#dbeafe", font=("Malgun Gothic", 10),
+        )
+        self.guide_button = tk.Button(
+            self.canvas, command=self._open_exercise_video, width=14,
+            bg="#dbeafe", fg="#172749", activebackground="#bfdbfe",
+            font=("Malgun Gothic", 10, "bold"), relief="flat", cursor="hand2",
+        )
+        self.canvas.create_window(671, y + 26, window=self.guide_button, anchor="e")
+        self._update_exercise_guide()
+
+    def _update_exercise_guide(self):
+        video = self.guide_videos[self.bike_occupied]
+        self.canvas.itemconfig(self.guide_caption, text=f"국민체력100 · {video.title}")
+        self.guide_button.configure(text="대체 운동 보기" if self.bike_occupied else "사용법 보기")
+
+    def _open_exercise_video(self):
+        video = self.guide_videos[self.bike_occupied]
+        if not webbrowser.open(video.url):
+            print(f"[안내] 브라우저를 열지 못했습니다. 영상 링크 {video.url}")
 
     def update_equipment(
         self,
@@ -665,6 +691,9 @@ class GymDashboard:
             text=f"점유 확률 {int(occupied_prob * 100)}%",
         )
         self.canvas.itemconfig(self.timer_items[idx], text=timer_text)
+        if idx == self.bike_index and is_occupied != self.bike_occupied:
+            self.bike_occupied = is_occupied
+            self._update_exercise_guide()
 
     def pump(self):
         """Tkinter 이벤트를 한 번 처리하고 창이 살아 있는지 반환하는 함수."""
@@ -672,9 +701,9 @@ class GymDashboard:
             return False
 
         try:
-            if self.holidays is not None and self.holidays.done():
-                self.canvas.itemconfig(self.calendar_item, text=self.holidays.result())
-                self.holidays = None
+            if self.guide_lookup is not None and self.guide_lookup.done():
+                self.guide_videos = self.guide_lookup.result()
+                self.guide_lookup = None
             self.root.update_idletasks()
             self.root.update()
             return self.is_open
@@ -877,7 +906,7 @@ def monitor_frames(cap, rois, classifier, dashboard, serial_bridge, stop_event):
             break
 
 
-def run_ai_monitor(show_holidays=False):
+def run_ai_monitor(bike_roi=None):
     """모델과 장치를 준비하고, 종료 경로에 관계없이 자원을 정리한다."""
     print("[정보] AI 모델을 불러오는 중입니다.")
     classifier = load_classifier()
@@ -894,11 +923,21 @@ def run_ai_monitor(show_holidays=False):
             print("[정보] 선택한 영역이 없어 종료합니다.")
             return 0
 
-        holidays = None
-        if show_holidays:
-            holidays = Future()
-            threading.Thread(target=lambda: holidays.set_result(holiday_summary()), daemon=True).start()
-        dashboard = GymDashboard(len(rois), holidays)
+        bike_index = None
+        guide_lookup = None
+        if bike_roi is not None:
+            if bike_roi <= len(rois):
+                bike_index = bike_roi - 1
+                service_key = os.environ.get("KSPO_SERVICE_KEY", "").strip()
+                if service_key:
+                    guide_lookup = Future()
+                    threading.Thread(
+                        target=lambda: guide_lookup.set_result(refresh_exercise_guides(service_key)),
+                        daemon=True,
+                    ).start()
+            else:
+                print(f"[안내] 선택한 영역에 ROI {bike_roi}번이 없어 운동 영상 안내를 건너뜁니다.")
+        dashboard = GymDashboard(len(rois), bike_index, guide_lookup)
         stop_event = threading.Event()
         if ENABLE_SERIAL:
             serial_bridge = BluetoothSerialBridge(SERIAL_PORT, SERIAL_BAUD, SERIAL_RECONNECT_DELAY)
@@ -925,8 +964,10 @@ def main(argv=None):
     modes.add_argument("--camera-check", action="store_true", help="카메라 연결과 프레임 수신 점검")
     modes.add_argument("--serial-check", action="store_true", help="COM 포트 목록과 포트 열기 점검")
     modes.add_argument("--led-test", action="store_true", help="Arduino에 LED 점등 패턴 전송")
-    modes.add_argument("--holiday-calendar", action="store_true", help="모니터링 중 한국 공휴일 표시")
+    modes.add_argument("--exercise-guide", metavar="ROI", type=int, help="지정한 실내 자전거 ROI에 운동 영상 안내 추가")
     args = parser.parse_args(argv)
+    if args.exercise_guide is not None and not 1 <= args.exercise_guide <= ROI_MAX_COUNT:
+        parser.error(f"--exercise-guide의 ROI 번호는 1~{ROI_MAX_COUNT}여야 합니다.")
     try:
         if args.check:
             return run_startup_check()
@@ -936,7 +977,7 @@ def main(argv=None):
             return run_serial_check()
         if args.led_test:
             return run_led_test()
-        return run_ai_monitor(show_holidays=args.holiday_calendar)
+        return run_ai_monitor(bike_roi=args.exercise_guide)
     except (OSError, RuntimeError, cv2.error, tk.TclError) as exc:
         print(f"[오류] {exc}")
         return 1

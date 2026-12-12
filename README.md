@@ -4,9 +4,9 @@
 
 <p align="center"><strong>사물인터넷(TIPS) 팀 프로젝트</strong> · Windows · Python 3.11 · Arduino Uno</p>
 
-<p align="center"><a href="#빠른-시작">빠른 시작</a> · <a href="#arduino-연결">Arduino 연결</a> · <a href="#공휴일-표시">공휴일 표시</a> · <a href="#오픈소스와-openapi">오픈소스와 OpenAPI</a></p>
+<p align="center"><a href="#빠른-시작">빠른 시작</a> · <a href="#arduino-연결">Arduino 연결</a> · <a href="#운동-영상-안내">운동 영상 안내</a> · <a href="#오픈소스와-openapi">오픈소스와 OpenAPI</a></p>
 
-<p align="center"><img src="docs/dashboard.png" width="720" alt="기구 6대의 사용 가능 여부, 점유 확률, 확정 대기 시간, 다음 공휴일을 표시하는 Project F 대시보드"></p>
+<p align="center"><img src="docs/dashboard.png" width="720" alt="기구 6대의 사용 상태와 점유 확률을 표시하고, 실내 자전거가 사용 중일 때 걷기 영상을 안내하는 Project F 대시보드"></p>
 
 <p align="center"><sub>예시 상태를 입력해 캡처한 실제 대시보드 화면</sub></p>
 
@@ -20,12 +20,15 @@ flowchart LR
     STATE --> UI[Tkinter 대시보드]
     STATE --> SERIAL[USB 또는 HC-06 Bluetooth 직렬 통신]
     SERIAL --> LED[Arduino · 빨강 / 초록 LED]
-    HOLIDAY[Nager.Date · 한국 공휴일] -. 선택 기능 .-> UI
+    STATE --> GUIDE[운동 영상 선택 · 실내 자전거 또는 걷기]
+    KSPO[국민체력100 OpenAPI] -. 영상 링크 .-> GUIDE
+    GUIDE --> UI
 ```
 
 - 영상에서 모니터링할 운동 기구의 영역(ROI)을 순서대로 선택합니다. 기본값으로 최대 **6개**의 영역을 분석합니다.
 - `Occupied` 확률이 **90% 이상으로 10초간** 유지되면 `사용 중`으로 확정합니다. 확률이 **90% 미만으로 10초간** 유지되면 `사용 가능`으로 돌아갑니다.
 - 처음 **4개** 영역은 Arduino의 LED와 대응합니다. **빨강**은 사용 중, **초록**은 사용 가능을 뜻합니다. 나머지 영역은 대시보드와 영상 창에서 확인합니다.
+- 지정한 실내 자전거가 비어 있으면 **사용법 보기**가 표시되고, 점유가 확정되면 **대체 운동 보기**로 전환됩니다.
 - 영상은 PC에서 처리하며 저장하거나 외부로 전송하지 않습니다. 모델과 라벨은 저장소에 포함되어 있습니다.
 
 ## 빠른 시작
@@ -104,13 +107,25 @@ arduino-cli core install arduino:avr
 arduino-cli compile --fqbn arduino:avr:uno arduino/HC06_MultiLED_Controller_4equip_fixed
 ```
 
-## 공휴일 표시
+## 운동 영상 안내
 
-운영자가 기구 사용 현황과 함께 공휴일 일정을 참고할 수 있도록 한국 기준으로 오늘 또는 올해의 다음 전국 공휴일을 보여줍니다. 이 옵션을 켜면 모니터링 시작 시 **Nager.Date REST API v4**를 조회합니다. 인증키 없이 사용할 수 있으며, 조회에 실패하면 대시보드에 `조회 불가`가 표시되고 모니터링은 계속됩니다. [Nager.Date API 사용 예시](https://github.com/nager/Nager.Date/blob/main/doc/examples/rest-api.md)
+`--exercise-guide` 뒤에 **실내 자전거를 선택할 ROI 번호**를 적습니다. 실내 자전거를 두 번째로 선택하는 경우 아래처럼 실행합니다. 대시보드 버튼을 누르면 `사용 가능` 상태에서는 실내 자전거타기 영상이, `사용 중` 상태에서는 대체 유산소 운동인 걷기 영상이 브라우저에서 열립니다. [실내 자전거타기](https://www.youtube.com/watch?v=7q4Qz15toLo) · [걷기](https://www.youtube.com/watch?v=PtvDeH7B--k)
 
 ```powershell
-.\.venv\Scripts\python.exe main.py --holiday-calendar
+.\.venv\Scripts\python.exe main.py --exercise-guide 2
 ```
+
+### OpenAPI 연결
+
+공공데이터포털에서 **국민체력100 동영상 정보** 활용을 신청한 뒤 일반 인증키를 현재 PowerShell 세션에 설정하세요. 프로그램은 시작할 때 두 운동의 영상 링크를 백그라운드에서 조회합니다. 인증키가 없거나 한쪽 영상 조회에 실패하면 해당 운동의 국민체력100 공개 영상 링크를 사용합니다. [국민체력100 동영상 정보 API](https://www.data.go.kr/data/15108846/openapi.do)
+
+```powershell
+$secureKey = Read-Host '국민체력100 일반 인증키(Decoding)' -AsSecureString
+$env:KSPO_SERVICE_KEY = [Net.NetworkCredential]::new('', $secureKey).Password
+.\.venv\Scripts\python.exe main.py --exercise-guide 2
+```
+
+자료 출처는 서울올림픽기념국민체육진흥공단 국민체력100입니다. 프로그램은 `TODZ_VDO_TRNG_VIDEO_I`의 운동명 검색 결과에서 영상 링크를 읽습니다.
 
 ## 파일 구성
 
@@ -119,7 +134,7 @@ arduino-cli compile --fqbn arduino:avr:uno arduino/HC06_MultiLED_Controller_4equ
 | [`main.py`](main.py) | 실행 진입점 |
 | [`project_f_common.py`](project_f_common.py) | 환경 변수와 기본 설정 |
 | [`project_f_features.py`](project_f_features.py) | ROI 선택, AI 추론, 대시보드, 시리얼 통신 |
-| [`project_f_holidays.py`](project_f_holidays.py) | 한국 공휴일 조회 및 표시 문구 생성 |
+| [`project_f_exercise_guides.py`](project_f_exercise_guides.py) | 국민체력100 운동 영상 링크 조회 |
 | [`keras_model.h5`](keras_model.h5), [`labels.txt`](labels.txt) | 학습 모델과 `Empty` / `Occupied` 클래스 |
 | [`arduino/`](arduino/) | Arduino LED 제어 스케치 |
 
@@ -129,4 +144,4 @@ arduino-cli compile --fqbn arduino:avr:uno arduino/HC06_MultiLED_Controller_4equ
 | --- | --- |
 | 오픈소스 도구 | 스케치 컴파일에는 [Arduino CLI](https://github.com/arduino/arduino-cli), Python 가상환경과 패키지 설치에는 [uv](https://github.com/astral-sh/uv), 변경 이력 관리에는 [Git](https://git-scm.com/)을 사용했습니다. |
 | 오픈소스 라이브러리 | 카메라와 영역 선택은 [OpenCV](https://github.com/opencv/opencv), 기구 점유 분류는 [TensorFlow](https://github.com/tensorflow/tensorflow)와 [TF-Keras](https://github.com/keras-team/tf-keras), PC의 COM 포트 통신은 [pySerial](https://github.com/pyserial/pyserial), Arduino의 HC-06 통신은 [SoftwareSerial](https://github.com/arduino/ArduinoCore-avr/tree/master/libraries/SoftwareSerial)을 사용합니다. |
-| 공공데이터 / OpenAPI | [Nager.Date 공개 REST API](https://github.com/nager/Nager.Date/blob/main/doc/examples/rest-api.md)의 `GET /api/v4/Holidays/KR/{year}`로 한국 공휴일을 조회합니다. |
+| 공공데이터 / OpenAPI | 실내 자전거의 점유 상태에 따라 기구 사용법 또는 대체 운동 영상을 안내합니다. [국민체육진흥공단 국민체력100 동영상 정보 API](https://www.data.go.kr/data/15108846/openapi.do) |
